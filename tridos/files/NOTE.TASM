@@ -1,0 +1,47 @@
+; NOTE.TASM - adds a line to the file NOTES.TXT.
+; Shows the file calls: SYS_LOAD reads a whole file into memory,
+; SYS_SAVE writes it back. Try NOTE a few times, then TYPE NOTES.TXT
+        .equ ROOM, 6000             ; most words of notes kept
+
+        li   a0, name
+        li   a1, buf
+        li   a2, ROOM
+        jalr ra, zero, SYS_LOAD     ; a0 = size, or -1 if there is no file yet
+        bgez a0, loaded
+        li   a0, 0
+loaded: mv   s0, a0                 ; s0 = words in the buffer
+        li   a0, ask
+        jalr ra, zero, SYS_PUTS
+        li   a0, buf                ; read the new line onto the end
+        add  a0, a0, s0
+        li   a1, 40
+        jalr ra, zero, SYS_READLINE
+        beqz a0, quit               ; an empty line: nothing to add
+        add  s0, s0, a0
+        li   t0, buf
+        add  t0, t0, s0
+        li   t1, 10                 ; end it with a newline
+        st   t1, 0(t0)
+        addi s0, s0, 1
+        li   a0, name
+        li   a1, buf
+        mv   a2, s0
+        jalr ra, zero, SYS_SAVE     ; a0 = 0, or negative: disk full ...
+        bltz a0, failed
+        li   a0, saved
+        jalr ra, zero, SYS_PUTS
+        mv   a0, s0
+        jalr ra, zero, SYS_PUTN
+        li   a0, words
+        jalr ra, zero, SYS_PUTS
+quit:   jalr zero, zero, SYS_EXIT
+failed: li   a0, oops
+        jalr ra, zero, SYS_PUTS
+        jalr zero, zero, SYS_EXIT
+
+name:   .string "NOTES.TXT"
+ask:    .string "Note: "
+saved:  .string "NOTES.TXT now has "
+words:  .string " words\n"
+oops:   .string "Could not save NOTES.TXT\n"
+buf:                                ; free memory from here up to PROG_END

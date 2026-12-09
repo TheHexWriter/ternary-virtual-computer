@@ -1,0 +1,43 @@
+; COLORS.TASM - fills the screen with colour: red grows to the right,
+; green grows downwards, blue is what is left. Each channel has 243
+; levels (-121..121). Uses SYS_DIV, since there is no divide instruction.
+        li   s0, SCREEN             ; s0 = pixel address
+        li   s1, 0                  ; s1 = y
+row:    li   a0, 242                ; green = y * 242 / (height - 1) - 121
+        mul  a0, a0, s1
+        li   a1, SCREEN_H
+        addi a1, a1, -1
+        jalr ra, zero, SYS_DIV
+        addi s3, a0, -121
+        li   s2, 0                  ; s2 = x
+pixel:  li   a0, 242                ; red = x * 242 / (width - 1) - 121
+        mul  a0, a0, s2
+        li   a1, SCREEN_W
+        addi a1, a1, -1
+        jalr ra, zero, SYS_DIV
+        addi s4, a0, -121
+        add  a0, s4, s3             ; blue = -(red + green) / 2
+        neg  a0, a0
+        li   a1, 2
+        jalr ra, zero, SYS_DIV
+        li   t2, B_STEP             ; colour = red + green * 243 + blue * 59049
+        mul  t1, a0, t2
+        li   t2, G_STEP
+        mul  t2, s3, t2
+        add  t1, t1, t2
+        add  t1, t1, s4
+        st   t1, 0(s0)
+        addi s0, s0, 1
+        addi s2, s2, 1
+        li   t0, SCREEN_W
+        blt  s2, t0, pixel
+        addi s1, s1, 1
+        li   t0, SCREEN_H
+        blt  s1, t0, row
+key:    li   t0, KEY                ; wait for a key (without the text cursor
+        ld   a0, 0(t0)              ; that SYS_GETC would draw): 0 = none yet
+        bnez a0, done
+        wait                        ; idle until one is pressed
+        j    key
+done:   jalr ra, zero, SYS_CLS      ; clear the screen and go back
+        jalr zero, zero, SYS_EXIT

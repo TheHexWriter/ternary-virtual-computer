@@ -1,0 +1,7 @@
+; HELLO.TASM - the smallest TriDOS program.
+; Type HELLO (or RUN HELLO.TASM) to assemble and run it.
+        li   a0, msg
+        jalr ra, zero, SYS_PUTS     ; print the message
+        jalr zero, zero, SYS_EXIT   ; back to the shell
+
+msg:    .string "Hello from a program TriDOS assembled itself!\n"

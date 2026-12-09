@@ -1,0 +1,3425 @@
+; ===========================================================================
+; TriDOS kernel 0.2
+;
+; Loaded by the boot sector at address 243 (right after the boot sector's own
+; 243 words). Builds with mkdisk.py, which appends two generated parts to this
+; file before assembling it: "predef:" (the names every program knows, such as
+; SCREEN and SYS_PUTS) and "font:" (95 glyphs x 3 words), then "kernel_end:".
+;
+; Parts: the console (ternary font on the pixel screen), the keyboard, a file
+; system on the disk, a command shell, and an assembler that turns .TASM files
+; on the disk into running programs.
+;
+; Calling convention (also for programs calling the kernel):
+;   arguments in a0..a5, result in a0, return address in ra.
+;   A routine may change a0..a5 and t0..t6; it keeps s0..s10 and sp.
+;
+; System calls: one instruction, since jalr can reach any address up to 9841:
+;       jalr ra, zero, 244          ; SYS_PUTC
+;   The table below never moves, so these numbers stay valid.
+;
+; Kernel variables live below address 9841 too, so a single instruction like
+;       ld t0, cur_x(zero)
+; reads one.
+; ===========================================================================
+
+        .equ CELL_W, 6              ; a character cell is 6 x 10 pixels:
+        .equ CELL_H, 10             ; 8 rows of glyph, then 2 rows of spacing
+        .equ PROMPT_LEN, 5          ; length of the prompt "T:\> "
+        .equ LINE_MAX, 255          ; longest input line
+
+        ; colours: r + 243*g + 59049*b, each channel -121..+121
+        .equ C_FG,          4449415   ; text           r   85, g   85, b   75
+        .equ C_BG,         -4455031   ; background     r -112, g -108, b  -75
+        .equ C_DIM,           -2930   ; text half-tone r  -14, g  -12, b    0
+        .equ C_HI,         -4706789   ; prompt (amber) r  121, g   70, b  -80
+        .equ C_HIDIM,      -4610434   ; its half-tone  r    5, g  -19, b  -78
+        .equ C_TITLE,       7170414   ; title (cyan)   r  -30, g  105, b  121
+        .equ C_TITLEDIM,    1357570   ; its half-tone  r  -71, g   -2, b   23
+        .equ C_ERR,        -2371559   ; errors (red)   r  121, g  -40, b  -40
+        .equ C_ERRDIM,     -3383770   ; its half-tone  r    5, g  -74, b  -57
+
+        ; the disk (see tridosfs.py for the same layout from the host side)
+        .equ SECTOR,         243      ; words in a sector
+        .equ FAT_BASE,      6561      ; sector 27: one FAT word per sector
+        .equ FAT_DATA,      6590      ; FAT word of the first data sector (29)
+        .equ DIR_BASE,      6804      ; sector 28: the directory
+        .equ DIR_ENTRIES,     27      ; 9 words each: name (4), size, first sector
+        .equ FIRST_DATA,      29
+        .equ DATA_SECTORS,   214      ; sectors 29..242
+
+        ; memory for programs
+        .equ PROG_START,    6561      ; programs are loaded and run here (3^8)
+        .equ EXE_HDR,       6560      ; an .EXE file starts with EXE_MAGIC, then the code
+        .equ EXE_MAGIC, -193710244    ; all 18 trits -
+        .equ STACK_WORDS,    729      ; kept free for the stack at the top of RAM
+        .equ ARG_MAX,         64      ; assembler: most operands on one line
+
+        .org 243
+
+; ---------------------------------------------------------------- entry points
+entry:        j    init             ; 243  the boot sector jumps here
+sys_putc:     j    putc             ; 244  a0 = character code
+sys_puts:     j    puts             ; 245  a0 = address of a 0-terminated string
+sys_getc:     j    getc             ; 246  -> a0 = next key (waits for one)
+sys_readline: j    readline         ; 247  a0 = buffer, a1 = max length -> a0 = length
+sys_cls:      j    cls              ; 248  clear the screen, cursor to the top left
+sys_putn:     j    putn             ; 249  a0 = number, printed in decimal
+sys_color:    j    setcolor         ; 250  a0 = text, a1 = background, a2 = half-tone
+sys_exit:     j    prog_exit        ; 251  end the program, back to the shell
+sys_load:     j    fs_load          ; 252  a0 = name, a1 = buffer, a2 = max words -> a0 = size or -1
+sys_save:     j    fs_save          ; 253  a0 = name, a1 = buffer, a2 = words -> a0 = 0 or error
+sys_delete:   j    fs_delete        ; 254  a0 = name -> a0 = 0 or -1
+sys_div:      j    div              ; 255  a0 / a1 -> a0 = quotient, a1 = remainder
+sys_fsize:    j    fs_size          ; 256  a0 = name -> a0 = size in words or -1
+sys_putt:     j    putt             ; 257  a0 = address of a packed (.tstring) string
+
+; ---------------------------------------------------------------- start-up
+init:   li   t0, VIDEO_W            ; ask the machine for its screen and RAM size
+        ld   t1, 0(t0)
+        st   t1, scr_w(zero)
+        li   t0, VIDEO_H
+        ld   t1, 0(t0)
+        st   t1, scr_h(zero)
+        li   t0, MEM_SIZE
+        ld   t1, 0(t0)
+        st   t1, mem_size(zero)
+
+        ld   a0, scr_w(zero)        ; text columns = width / CELL_W
+        li   a1, CELL_W
+        call div
+        st   a0, cols(zero)
+        ld   a0, scr_h(zero)        ; text rows = height / CELL_H
+        li   a1, CELL_H
+        call div
+        st   a0, rows(zero)
+        ld   t0, scr_w(zero)        ; words in one line of text
+        li   t1, CELL_H
+        mul  t0, t0, t1
+        st   t0, line_words(zero)
+        ld   t0, scr_w(zero)        ; screen size and centre, for the assembler
+        ld   t1, scr_h(zero)
+        mul  t0, t0, t1
+        st   t0, scr_size(zero)
+        ld   a0, scr_w(zero)
+        li   a1, 2
+        call div
+        st   a0, scr_cx(zero)
+        ld   a0, scr_h(zero)
+        li   a1, 2
+        call div
+        st   a0, scr_cy(zero)
+
+        ld   t0, cols(zero)         ; longest input line: what fits after the prompt
+        addi t0, t0, -PROMPT_LEN
+        addi t0, t0, -1
+        li   t1, LINE_MAX
+        ble  t0, t1, lmax_ok
+        mv   t0, t1
+lmax_ok: st  t0, line_max(zero)
+
+        ld   t0, mem_size(zero)     ; programs get PROG_START up to the stack
+        addi t0, t0, -STACK_WORDS
+        st   t0, prog_end(zero)
+
+        li   a0, 0                  ; a file system has sectors 0 and 28 reserved
+        call fat_get
+        li   t0, -2
+        bne  a0, t0, no_fs
+        li   a0, 28
+        call fat_get
+        li   t0, -2
+        bne  a0, t0, no_fs
+        li   t0, 1
+        st   t0, fs_ok(zero)
+no_fs:
+
+        call normal
+        call cls
+
+        li   a0, C_TITLE            ; the banner
+        li   a1, C_BG
+        li   a2, C_TITLEDIM
+        call setcolor
+        li   a0, s_title
+        call putt
+        call normal
+        li   a0, s_rule
+        call putt
+
+        li   a0, s_mem              ; "Memory  19683 words, kernel at 243-1234"
+        call putt
+        ld   a0, mem_size(zero)
+        call putn
+        li   a0, s_kernel
+        call putt
+        li   a0, entry
+        call putn
+        li   a0, 45                 ; '-'
+        call putc
+        li   a0, kernel_end
+        addi a0, a0, -1
+        call putn
+        li   a0, 10
+        call putc
+
+        li   a0, s_screen           ; "Screen  320x240 pixels, 53x24 characters"
+        call putt
+        ld   a0, scr_w(zero)
+        call putn
+        li   a0, 120                ; 'x'
+        call putc
+        ld   a0, scr_h(zero)
+        call putn
+        li   a0, s_pixels
+        call putt
+        ld   a0, cols(zero)
+        call putn
+        li   a0, 120
+        call putc
+        ld   a0, rows(zero)
+        call putn
+        li   a0, s_chars
+        call putt
+
+        li   a0, s_disk             ; "Disk    3 files, 51516 words free"
+        call putt
+        ld   t0, fs_ok(zero)
+        bnez t0, init_fs
+        li   a0, s_nofs
+        call putt
+        li   a0, 10
+        call putc
+        j    init_hint
+init_fs: call disk_summary
+init_hint: li a0, s_hint
+        call putt
+
+; ---------------------------------------------------------------- the shell
+main:   li   a0, C_HI               ; prompt
+        li   a1, C_BG
+        li   a2, C_HIDIM
+        call setcolor
+        li   a0, s_prompt
+        call putt
+        call normal
+
+        li   a0, linebuf
+        ld   a1, line_max(zero)
+        call readline
+        call split                  ; -> words in sh_argv, a0 = how many
+        beqz a0, main               ; empty line: just a new prompt
+        st   a0, sh_argc(zero)
+        ld   a0, sh_argv(zero)      ; commands are not case-sensitive
+        call upper
+
+        li   s0, cmds               ; look the command up
+mn_find: ld  a1, 0(s0)
+        beqz a1, mn_prog
+        ld   a0, sh_argv(zero)
+        call strcmp_t
+        beqz a0, mn_found
+        addi s0, s0, 3
+        j    mn_find
+mn_found: ld t0, 2(s0)              ; needs the file system?
+        beqz t0, mn_go
+        ld   t1, fs_ok(zero)
+        beqz t1, mn_nofs
+        li   t1, 2                  ; 2: its words are file names, in capitals
+        bne  t0, t1, mn_go
+        li   s1, 1
+mn_upper: ld t0, sh_argc(zero)
+        bge  s1, t0, mn_go
+        li   t0, sh_argv
+        add  t0, t0, s1
+        ld   a0, 0(t0)
+        call upper
+        addi s1, s1, 1
+        j    mn_upper
+mn_go:  ld   t0, 1(s0)
+        ld   a0, sh_argc(zero)
+        li   a1, sh_argv
+        jalr ra, t0, 0
+        j    main
+
+mn_prog: ld  t0, fs_ok(zero)        ; not a command: a program of that name?
+        beqz t0, mn_bad
+        ld   a0, sh_argc(zero)
+        li   a1, sh_argv
+        call run_named
+        beqz a0, main
+mn_bad: li   a0, s_badcmd
+        li   a1, 0
+        call err
+        j    main
+mn_nofs: li  a0, s_nofs
+        li   a1, 0
+        call err
+        j    main
+
+; split: break linebuf into words at spaces (in place: each word gets a 0
+; after it). -> sh_argv = the words' addresses, a0 = how many (at most 16).
+split:  li   t0, linebuf
+        li   t1, sh_argv
+        li   t2, 0
+sl_skip: ld  t3, 0(t0)
+        beqz t3, sl_done
+        li   t4, 32
+        bne  t3, t4, sl_word
+        addi t0, t0, 1
+        j    sl_skip
+sl_word: li  t4, 16
+        bge  t2, t4, sl_done
+        add  t5, t1, t2
+        st   t0, 0(t5)
+        addi t2, t2, 1
+sl_scan: addi t0, t0, 1
+        ld   t3, 0(t0)
+        beqz t3, sl_done
+        li   t4, 32
+        bne  t3, t4, sl_scan
+        st   zero, 0(t0)
+        addi t0, t0, 1
+        j    sl_skip
+sl_done: mv  a0, t2
+        ret
+
+; ---------------------------------------------------------------- commands
+; Each command gets a0 = number of words, a1 = address of the word list
+; (word 0 is the command itself).
+
+cmd_help: li a0, s_help
+        j    putt
+
+cmd_ver: li  a0, s_title
+        j    putt
+
+cmd_cls: j   cls
+
+cmd_echo: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        addi s0, a0, -1             ; s0 = words left
+        addi s1, a1, 1              ; s1 = next word
+ce_loop: blez s0, ce_end
+        ld   a0, 0(s1)
+        call puts
+        addi s1, s1, 1
+        addi s0, s0, -1
+        blez s0, ce_end
+        li   a0, 32
+        call putc
+        j    ce_loop
+ce_end: li   a0, 10
+        call putc
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+cmd_mem: addi sp, sp, -1
+        st   ra, 0(sp)
+        li   a0, s_m_mem
+        call putt
+        ld   a0, mem_size(zero)
+        call putn
+        li   a0, s_words_nl
+        call putt
+        li   a0, s_m_kernel
+        call putt
+        li   a0, entry
+        call putn
+        li   a0, 45
+        call putc
+        li   a0, kernel_end
+        addi a0, a0, -1
+        call putn
+        li   a0, 10
+        call putc
+        li   a0, s_m_prog
+        call putt
+        ld   t0, prog_end(zero)
+        li   t1, PROG_START
+        bgt  t0, t1, cm_prog
+        li   a0, s_m_noprog
+        call putt
+        j    cm_disk
+cm_prog: li  a0, PROG_START
+        call putn
+        li   a0, 45
+        call putc
+        ld   a0, prog_end(zero)
+        addi a0, a0, -1
+        call putn
+        li   a0, s_comma
+        call putt
+        ld   a0, prog_end(zero)
+        addi a0, a0, -PROG_START
+        call putn
+        li   a0, s_words_nl
+        call putt
+cm_disk: ld  t0, fs_ok(zero)
+        beqz t0, cm_done
+        li   a0, s_m_disk
+        call putt
+        call free_count
+        call putn
+        li   a0, s_m_sectors
+        call putt
+cm_done: ld  ra, 0(sp)
+        addi sp, sp, 1
+        ret
+
+cmd_dir: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        li   s0, 0                  ; s0 = directory entry
+cd_loop: li  t0, DIR_ENTRIES
+        bge  s0, t0, cd_sum
+        mv   a0, s0
+        call ent_read
+        ld   t0, ent(zero)
+        beqz t0, cd_next
+        call ent_name               ; prints the name -> a0 = its length
+        li   t0, 13
+        sub  s2, t0, a0
+cd_pad: blez s2, cd_size
+        li   a0, 32
+        call putc
+        addi s2, s2, -1
+        j    cd_pad
+cd_size: ld  a0, ent_size(zero)
+        li   a1, 6
+        call putnw
+        li   a0, s_words_nl
+        call putt
+cd_next: addi s0, s0, 1
+        j    cd_loop
+cd_sum: call disk_summary
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+cmd_type: addi sp, sp, -2
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        li   t0, 2
+        bne  a0, t0, ct_usage
+        ld   s0, 1(a1)
+        mv   a0, s0
+        call fs_findname
+        bltz a0, ct_nf
+        call rd_open
+ct_loop: call rd_getc
+        beqz a0, ct_end
+        call putc
+        j    ct_loop
+ct_end: ld   t0, cur_x(zero)
+        beqz t0, ct_ret
+        call newline
+ct_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        addi sp, sp, 2
+        ret
+ct_nf:  li   a0, s_notfound
+        mv   a1, s0
+        call err
+        j    ct_ret
+ct_usage: li a0, u_type
+        li   a1, 0
+        call err
+        j    ct_ret
+
+; WRITE file: type a text file line by line; a line with just "." ends it.
+; The text is collected in the program area, then saved.
+cmd_write: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        li   t0, 2
+        bne  a0, t0, cw_usage
+        ld   s0, 1(a1)              ; s0 = file name
+        mv   a0, s0
+        call fs_pack
+        bltz a0, cw_badname
+        ld   t0, prog_end(zero)
+        li   t1, PROG_START
+        ble  t0, t1, cw_nomem
+        li   a0, s_writehint
+        call putt
+        li   s1, PROG_START         ; s1 = where the next character goes
+cw_line: li  a0, aline               ; a line may fill the screen's width
+        ld   a1, cols(zero)
+        addi a1, a1, -1
+        li   t0, LINE_MAX
+        ble  a1, t0, cw_read
+        mv   a1, t0
+cw_read: call readline
+        mv   s2, a0                 ; s2 = length of the line
+        li   t0, 1
+        bne  s2, t0, cw_add
+        ld   t0, aline(zero)
+        li   t1, 46                 ; '.'
+        beq  t0, t1, cw_save
+cw_add: add  t0, s1, s2
+        addi t0, t0, 1
+        ld   t1, prog_end(zero)
+        bgt  t0, t1, cw_full
+        li   t2, aline
+cw_copy: beqz s2, cw_nl
+        ld   t3, 0(t2)
+        st   t3, 0(s1)
+        addi s1, s1, 1
+        addi t2, t2, 1
+        addi s2, s2, -1
+        j    cw_copy
+cw_nl:  li   t3, 10
+        st   t3, 0(s1)
+        addi s1, s1, 1
+        j    cw_line
+cw_full: li  a0, s_memfull
+        li   a1, 0
+        call err
+cw_save: mv  a0, s0
+        li   a1, PROG_START
+        addi a2, s1, -PROG_START
+        mv   s2, a2
+        call fs_save
+        bltz a0, cw_saveerr
+        mv   a0, s2
+        call putn
+        li   a0, s_saved
+        call putt
+        mv   a0, s0
+        call puts
+        li   a0, 10
+        call putc
+        j    cw_ret
+cw_saveerr: mv a1, s0
+        call save_err
+        j    cw_ret
+cw_badname: li a0, s_badname
+        mv   a1, s0
+        call err
+        j    cw_ret
+cw_nomem: li a0, s_noprog
+        li   a1, 0
+        call err
+        j    cw_ret
+cw_usage: li a0, u_write
+        li   a1, 0
+        call err
+cw_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+cmd_del: addi sp, sp, -2
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        li   t0, 2
+        bne  a0, t0, cx_usage
+        ld   s0, 1(a1)
+        mv   a0, s0
+        call fs_delete
+        bgez a0, cx_ret
+        li   a0, s_notfound
+        mv   a1, s0
+        call err
+        j    cx_ret
+cx_usage: li a0, u_del
+        li   a1, 0
+        call err
+cx_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        addi sp, sp, 2
+        ret
+
+cmd_ren: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        li   t0, 3
+        bne  a0, t0, cr_usage
+        ld   s0, 1(a1)
+        ld   s1, 2(a1)
+        mv   a0, s0
+        mv   a1, s1
+        call fs_rename
+        bgez a0, cr_ret
+        li   t0, -1
+        beq  a0, t0, cr_nf
+        li   t0, -2
+        beq  a0, t0, cr_bad
+        li   a0, s_exists
+        mv   a1, s1
+        call err
+        j    cr_ret
+cr_nf:  li   a0, s_notfound
+        mv   a1, s0
+        call err
+        j    cr_ret
+cr_bad: li   a0, s_badname
+        mv   a1, s1
+        call err
+        j    cr_ret
+cr_usage: li a0, u_ren
+        li   a1, 0
+        call err
+cr_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+; COPY from to: through the program area, so files up to its size.
+cmd_copy: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        li   t0, 3
+        bne  a0, t0, cc_usage
+        ld   s0, 1(a1)
+        ld   s1, 2(a1)
+        mv   a0, s0
+        li   a1, PROG_START
+        ld   a2, prog_end(zero)
+        addi a2, a2, -PROG_START
+        mv   s2, a2                 ; s2 = room
+        call fs_load
+        bltz a0, cc_nf
+        bgt  a0, s2, cc_big
+        mv   s2, a0
+        mv   a0, s1
+        li   a1, PROG_START
+        mv   a2, s2
+        call fs_save
+        bltz a0, cc_saveerr
+        mv   a0, s2
+        call putn
+        li   a0, s_copied
+        call putt
+        j    cc_ret
+cc_saveerr: mv a1, s1
+        call save_err
+        j    cc_ret
+cc_nf:  li   a0, s_notfound
+        mv   a1, s0
+        call err
+        j    cc_ret
+cc_big: li   a0, s_toobig
+        mv   a1, s0
+        call err
+        j    cc_ret
+cc_usage: li a0, u_copy
+        li   a1, 0
+        call err
+cc_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+; RUN file [arguments]
+cmd_run: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        li   t0, 2
+        blt  a0, t0, ru_usage
+        addi s1, a0, -1             ; the program sees: its name, its arguments
+        addi s2, a1, 1
+        ld   s0, 0(s2)
+        mv   a0, s0                 ; the name in capitals, the arguments as typed
+        call upper
+        mv   a0, s1
+        mv   a1, s2
+        call run_named
+        bgez a0, ru_ret
+        li   a0, s_notfound
+        mv   a1, s0
+        call err
+        j    ru_ret
+ru_usage: li a0, u_run
+        li   a1, 0
+        call err
+ru_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+; ASM file [out]: assemble a .TASM file and save the code as an .EXE file
+; (default: the same name with .EXE).
+cmd_asm: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        li   t0, 2
+        blt  a0, t0, ca_usage
+        li   t0, 3
+        bgt  a0, t0, ca_usage
+        ld   s0, 1(a1)              ; s0 = source
+        li   s1, 0
+        bne  a0, t0, ca_src
+        ld   s1, 2(a1)              ; s1 = output, if given
+ca_src: ld   t0, prog_end(zero)
+        li   t1, PROG_START
+        ble  t0, t1, ca_nomem
+        mv   a0, s0
+        call fs_findname
+        bltz a0, ca_nf
+        call asm
+        bltz a0, ca_ret             ; the assembler has said what is wrong
+        bnez s1, ca_save
+        mv   a0, s0
+        li   a1, x_exe
+        call mkname
+        mv   s1, a0
+ca_save: li  t0, EXE_MAGIC
+        li   t1, EXE_HDR
+        st   t0, 0(t1)
+        mv   a0, s1
+        li   a1, EXE_HDR
+        ld   a2, asm_end(zero)
+        addi a2, a2, -EXE_HDR
+        call fs_save
+        bltz a0, ca_saveerr
+        ld   a0, asm_end(zero)
+        addi a0, a0, -PROG_START
+        call putn
+        li   a0, s_asmdone
+        call putt
+        mv   a0, s1
+        call puts
+        li   a0, 10
+        call putc
+        j    ca_ret
+ca_saveerr: mv a1, s1
+        call save_err
+        j    ca_ret
+ca_nf:  li   a0, s_notfound
+        mv   a1, s0
+        call err
+        j    ca_ret
+ca_nomem: li a0, s_noprog
+        li   a1, 0
+        call err
+        j    ca_ret
+ca_usage: li a0, u_asm
+        li   a1, 0
+        call err
+ca_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+; ---------------------------------------------------------------- programs
+; run_named: a0 = number of words, a1 = word list; word 0 names the program.
+; Tries the name as given, then with .EXE, then with .TASM.
+; -> a0 = 0 if a file was found (and run, or its errors shown), -1 if not.
+run_named: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        mv   s0, a0
+        mv   s1, a1
+        ld   a0, 0(s1)
+        call fs_findname
+        bgez a0, rn_go
+        ld   a0, 0(s1)
+        call hasdot
+        bnez a0, rn_none
+        ld   a0, 0(s1)
+        li   a1, x_exe
+        call mkname
+        call fs_findname
+        bgez a0, rn_go
+        ld   a0, 0(s1)
+        li   a1, x_tasm
+        call mkname
+        call fs_findname
+        bgez a0, rn_go
+rn_none: li  a0, -1
+        j    rn_ret
+rn_go:  mv   a1, s0
+        mv   a2, s1
+        call run_entry
+        li   a0, 0
+rn_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+; run_entry: a0 = directory entry, a1 = argument count, a2 = argument list.
+; An .EXE file (first word EXE_MAGIC) is loaded at EXE_HDR; anything else is
+; assembled as source. Then the program is called at PROG_START with
+; a0 = argument count, a1 = argument list. It returns with ret (if it kept ra)
+; or with SYS_EXIT.
+run_entry: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        mv   s0, a0
+        mv   s1, a1
+        mv   s2, a2
+        ld   t0, prog_end(zero)
+        li   t1, PROG_START
+        ble  t0, t1, re_nomem
+        call rd_open                ; a0 = the entry: peek at the first word
+        call rd_getc
+        li   t0, EXE_MAGIC
+        bne  a0, t0, re_src
+        ld   t0, ent_size(zero)     ; a program file
+        ld   a2, prog_end(zero)
+        addi a2, a2, -EXE_HDR
+        bgt  t0, a2, re_big
+        li   a1, EXE_HDR
+        call ld_entry
+        j    re_go
+re_src: mv   a0, s0                 ; a source file
+        call asm
+        bltz a0, re_ret
+        ld   t0, asm_end(zero)
+        li   t1, PROG_START
+        beq  t0, t1, re_empty
+re_go:  st   sp, shell_sp(zero)
+        mv   a0, s1
+        mv   a1, s2
+        jalr ra, zero, PROG_START
+prog_ret: ld sp, shell_sp(zero)
+        call normal
+        ld   t0, cur_x(zero)
+        beqz t0, re_ret
+        call newline
+        j    re_ret
+re_big: li   a0, s_toobig
+        li   a1, 0
+        call err
+        j    re_ret
+re_empty: li a0, s_empty
+        li   a1, 0
+        call err
+        j    re_ret
+re_nomem: li a0, s_noprog
+        li   a1, 0
+        call err
+re_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+; SYS_EXIT: back to the shell from anywhere in a program.
+prog_exit: j prog_ret
+
+; ---------------------------------------------------------------- console
+; putc: a0 = character. Printable characters (32..126) are drawn at the cursor;
+; 10 = new line, 13 = back to column 0, 8 = backspace, 9 = tab (to the next
+; column that is a multiple of 8). Others are ignored.
+putc:   addi sp, sp, -1
+        st   ra, 0(sp)
+        li   t0, 10
+        beq  a0, t0, pc_nl
+        li   t0, 13
+        beq  a0, t0, pc_cr
+        li   t0, 8
+        beq  a0, t0, pc_bs
+        li   t0, 9
+        beq  a0, t0, pc_tab
+        li   t0, 32
+        blt  a0, t0, pc_done
+        li   t0, 126
+        bgt  a0, t0, pc_done
+        call drawch
+        ld   t0, cur_x(zero)
+        addi t0, t0, 1
+        st   t0, cur_x(zero)
+        ld   t1, cols(zero)
+        blt  t0, t1, pc_done        ; past the last column: wrap to the next line
+pc_nl:  call newline
+        j    pc_done
+pc_cr:  st   zero, cur_x(zero)
+        j    pc_done
+pc_bs:  ld   t0, cur_x(zero)        ; backspace: step back and blank that cell
+        beqz t0, pc_done
+        addi t0, t0, -1
+        st   t0, cur_x(zero)
+        li   a0, 32
+        call drawch
+        j    pc_done
+pc_tab: li   a0, 32
+        call putc
+        ld   t0, cur_x(zero)
+        li   t1, 8
+pc_mod: blt  t0, t1, pc_tab2
+        sub  t0, t0, t1
+        j    pc_mod
+pc_tab2: bnez t0, pc_tab
+pc_done: ld  ra, 0(sp)
+        addi sp, sp, 1
+        ret
+
+; puts: a0 = address of a string, one character per word, ending with 0.
+puts:   addi sp, sp, -2
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        mv   s0, a0
+ps_next: ld  a0, 0(s0)
+        beqz a0, ps_done
+        call putc
+        addi s0, s0, 1
+        j    ps_next
+ps_done: ld  ra, 0(sp)
+        ld   s0, 1(sp)
+        addi sp, sp, 2
+        ret
+
+; putn: a0 = number, printed in decimal. Each digit is found by subtracting its
+; power of ten as often as it fits.
+putn:   addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        mv   s0, a0
+        bgez s0, pn_pos
+        li   a0, 45                 ; '-'
+        call putc
+        neg  s0, s0
+pn_pos: li   s1, pow10              ; s1 walks through the powers of ten
+        li   s2, 0                  ; s2 = 1 once a digit has been printed
+pn_pow: ld   t0, 0(s1)
+        beqz t0, pn_done
+        li   a0, 0                  ; a0 = this digit
+pn_sub: blt  s0, t0, pn_got
+        sub  s0, s0, t0
+        addi a0, a0, 1
+        j    pn_sub
+pn_got: bnez a0, pn_show
+        bnez s2, pn_show
+        li   t1, 1                  ; leading zero: skipped, except for the ones digit
+        bne  t0, t1, pn_skip
+pn_show: li  s2, 1
+        addi a0, a0, 48             ; '0' + digit
+        call putc
+pn_skip: addi s1, s1, 1
+        j    pn_pow
+pn_done: ld  ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+; putnw: a0 = number, a1 = width: printed right-aligned (spaces first).
+putnw:  addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        mv   s0, a0
+        mv   s1, a1
+        mv   t0, a0                 ; count the digits of |a0|
+        bgez t0, pw_abs
+        neg  t0, t0
+        addi s1, s1, -1             ; room for the '-'
+pw_abs: li   t1, 1
+        li   t2, 10
+pw_len: blt  t0, t2, pw_pad
+        addi t1, t1, 1
+        li   t3, 9
+        bge  t1, t3, pw_pad
+        li   t3, 10
+        mul  t2, t2, t3
+        j    pw_len
+pw_pad: sub  s1, s1, t1
+pw_sp:  blez s1, pw_num
+        li   a0, 32
+        call putc
+        addi s1, s1, -1
+        j    pw_sp
+pw_num: mv   a0, s0
+        call putn
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+; newline: cursor to the start of the next line, scrolling at the bottom.
+newline: st  zero, cur_x(zero)
+        ld   t0, cur_y(zero)
+        addi t0, t0, 1
+        ld   t1, rows(zero)
+        blt  t0, t1, nl_set
+        addi sp, sp, -1
+        st   ra, 0(sp)
+        call scroll
+        ld   ra, 0(sp)
+        addi sp, sp, 1
+        ld   t0, rows(zero)
+        addi t0, t0, -1
+nl_set: st   t0, cur_y(zero)
+        ret
+
+; scroll: move every line of text up by one, and clear the last line.
+scroll: li   t0, SCREEN             ; t0 = destination
+        ld   t3, line_words(zero)
+        add  t1, t0, t3             ; t1 = source, one line of text lower
+        ld   t2, rows(zero)
+        addi t2, t2, -1
+        mul  t2, t2, t3             ; t2 = words to move
+        beqz t2, sc_clear
+sc_move: ld  t4, 0(t1)
+        st   t4, 0(t0)
+        addi t0, t0, 1
+        addi t1, t1, 1
+        addi t2, t2, -1
+        bnez t2, sc_move
+sc_clear: ld t4, bg(zero)           ; t0 is now at the start of the last line
+sc_fill: st  t4, 0(t0)
+        addi t0, t0, 1
+        addi t3, t3, -1
+        bnez t3, sc_fill
+        ret
+
+; cls: fill the screen with the background colour; cursor to the top left.
+cls:    li   t0, SCREEN
+        ld   t1, scr_size(zero)
+        add  t1, t1, t0             ; t1 = end of the screen
+        ld   t2, bg(zero)
+cl_fill: st  t2, 0(t0)
+        addi t0, t0, 1
+        blt  t0, t1, cl_fill
+        st   zero, cur_x(zero)
+        st   zero, cur_y(zero)
+        ret
+
+; setcolor: a0 = text colour, a1 = background, a2 = half-tone (for trit -1 pixels).
+setcolor: st a0, fg(zero)
+        st   a1, bg(zero)
+        st   a2, dim(zero)
+        ret
+
+; normal: the usual text colours.
+normal: li   a0, C_FG
+        li   a1, C_BG
+        li   a2, C_DIM
+        j    setcolor
+
+; err: a0 = message (packed), a1 = 0 or a name (a plain string) to show after it. Printed in red, on a
+; line of its own.
+err:    addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        mv   s0, a0
+        mv   s1, a1
+        ld   t0, cur_x(zero)
+        beqz t0, ee_col
+        call newline
+ee_col: li   a0, C_ERR
+        li   a1, C_BG
+        li   a2, C_ERRDIM
+        call setcolor
+        mv   a0, s0
+        call putt
+        beqz s1, ee_nl
+        li   a0, s_colon
+        call putt
+        mv   a0, s1
+        call puts
+ee_nl:  li   a0, 10
+        call putc
+        call normal
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+; save_err: a0 = error from fs_save, a1 = the file name: says what went wrong.
+save_err: li t0, -1
+        beq  a0, t0, se_name
+        li   t0, -2
+        beq  a0, t0, se_dir
+        li   a0, s_diskfull
+        j    err
+se_name: li  a0, s_badname
+        j    err
+se_dir: li   a0, s_dirfull
+        j    err
+
+; celladdr: t0 = screen address of the cursor cell's top-left pixel.
+; Called with  jal t6, celladdr  (returns through t6, so it needs no stack).
+; Changes t1, t2.
+celladdr: ld t0, cur_y(zero)
+        ld   t1, line_words(zero)
+        mul  t0, t0, t1
+        ld   t1, cur_x(zero)
+        li   t2, CELL_W
+        mul  t1, t1, t2
+        add  t0, t0, t1
+        li   t1, SCREEN
+        add  t0, t0, t1
+        jalr zero, t6, 0
+
+; drawch: draw character a0 (32..126) in the cursor cell, cursor not moved.
+; A glyph is 3 words; each holds up to 3 rows of 6 pixels, one row per tryte
+; (lowest tryte = top row, lowest trit = leftmost pixel). Trit +1 = text colour,
+; 0 = background, -1 = half-tone. The 2 spacing rows below are set to background.
+drawch: jal  t6, celladdr           ; t0 = pixel pointer
+        addi t1, a0, -32
+        li   t2, 3
+        mul  t1, t1, t2
+        li   t2, font
+        add  t1, t1, t2             ; t1 = the glyph's first word
+        ld   a1, fg(zero)
+        ld   a2, bg(zero)
+        ld   a3, dim(zero)
+        ld   a4, scr_w(zero)
+        addi a4, a4, -CELL_W        ; a4 = from the end of a cell row to the next row
+        li   t6, 8                  ; t6 = glyph rows left
+dc_word: ld  t2, 0(t1)              ; t2 = word holding the next rows
+        addi t1, t1, 1
+        li   t5, 3                  ; t5 = rows left in this word
+dc_row: shri t3, t2, 6              ; split off the lowest tryte:
+        shli t4, t3, 6              ;   t3 = the rest of the word
+        sub  t4, t2, t4             ;   t4 = this row
+        mv   t2, t3
+        li   a5, CELL_W             ; a5 = pixels left in this row
+dc_pix: shri t3, t4, 1              ; split off the lowest trit:
+        shli a0, t3, 1              ;   t3 = the rest of the row
+        sub  a0, t4, a0             ;   a0 = this pixel: -1, 0 or +1
+        mv   t4, t3
+        bgtz a0, dc_ink
+        bltz a0, dc_half
+        st   a2, 0(t0)
+        j    dc_next
+dc_ink: st   a1, 0(t0)
+        j    dc_next
+dc_half: st  a3, 0(t0)
+dc_next: addi t0, t0, 1
+        addi a5, a5, -1
+        bnez a5, dc_pix
+        add  t0, t0, a4
+        addi t6, t6, -1
+        beqz t6, dc_gap
+        addi t5, t5, -1
+        bnez t5, dc_row
+        j    dc_word
+dc_gap: li   t6, CELL_H
+        addi t6, t6, -8             ; the spacing rows
+dc_gap_row: li a5, CELL_W
+dc_gap_pix: st a2, 0(t0)
+        addi t0, t0, 1
+        addi a5, a5, -1
+        bnez a5, dc_gap_pix
+        add  t0, t0, a4
+        addi t6, t6, -1
+        bnez t6, dc_gap_row
+        ret
+
+; cursor: a0 = colour; draws (or, with the background colour, erases) the
+; underline cursor in the first spacing row of the cursor cell.
+cursor: jal  t6, celladdr
+        ld   t1, scr_w(zero)
+        li   t2, 8
+        mul  t1, t1, t2
+        add  t0, t0, t1             ; row 8 of the cell
+        li   t2, 5
+cu_pix: st   a0, 0(t0)
+        addi t0, t0, 1
+        addi t2, t2, -1
+        bnez t2, cu_pix
+        ret
+
+; ---------------------------------------------------------------- keyboard
+; getc: -> a0 = next key code. Shows the cursor and idles the CPU (wait) until
+; a key arrives.
+getc:   addi sp, sp, -2
+        st   ra, 0(sp)
+        ld   a0, fg(zero)
+        call cursor
+gc_poll: li  t0, KEY
+        ld   a0, 0(t0)
+        bnez a0, gc_got
+        wait                        ; sleep until a key is pressed
+        j    gc_poll
+gc_got: st   a0, 1(sp)
+        ld   a0, bg(zero)
+        call cursor
+        ld   a0, 1(sp)
+        ld   ra, 0(sp)
+        addi sp, sp, 2
+        ret
+
+; readline: a0 = buffer, a1 = most characters to accept -> a0 = length.
+; Echoes the typing; Backspace edits; Enter ends the line. The buffer gets the
+; characters and a 0 after them.
+readline: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        mv   s0, a0                 ; s0 = buffer
+        mv   s1, a1                 ; s1 = maximum length
+        li   s2, 0                  ; s2 = length so far
+rl_key: call getc
+        li   t0, 10
+        beq  a0, t0, rl_enter
+        li   t0, 8
+        beq  a0, t0, rl_back
+        li   t0, 32                 ; ignore anything not printable
+        blt  a0, t0, rl_key
+        li   t0, 126
+        bgt  a0, t0, rl_key
+        bge  s2, s1, rl_key         ; line full
+        add  t0, s0, s2
+        st   a0, 0(t0)
+        addi s2, s2, 1
+        call putc
+        j    rl_key
+rl_back: beqz s2, rl_key
+        addi s2, s2, -1
+        li   a0, 8
+        call putc
+        j    rl_key
+rl_enter: add t0, s0, s2
+        st   zero, 0(t0)
+        li   a0, 10
+        call putc
+        mv   a0, s2
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+; ---------------------------------------------------------------- helpers
+; div: a0 / a1 -> a0 = quotient (rounded toward zero), a1 = remainder (with the
+; sign of a0). Dividing by 0 gives 0, remainder a0.
+; Long division in base 3: a1 times 1, 3, 9, 27, ... is subtracted from the top
+; down, at most twice each.
+div:    bnez a1, dv_go
+        mv   a1, a0
+        li   a0, 0
+        ret
+dv_go:  li   t5, 0                  ; t5 = 1: negate the quotient
+        li   t6, 0                  ; t6 = 1: negate the remainder
+        bgez a0, dv_a
+        neg  a0, a0
+        li   t5, 1
+        li   t6, 1
+dv_a:   bgez a1, dv_b
+        neg  a1, a1
+        li   t0, 1
+        sub  t5, t0, t5
+dv_b:   li   t0, divtab             ; divtab = a1, 3*a1, 9*a1, ... up to a0
+        mv   t1, a1
+        li   t2, 0
+dv_tab: bgt  t1, a0, dv_q
+        st   t1, 0(t0)
+        addi t0, t0, 1
+        addi t2, t2, 1
+        li   t3, 64570081           ; tripling more would not fit in a word
+        bgt  t1, t3, dv_q
+        shli t1, t1, 1
+        j    dv_tab
+dv_q:   li   t3, 0                  ; t3 = quotient
+dv_digit: beqz t2, dv_sign
+        addi t0, t0, -1
+        addi t2, t2, -1
+        ld   t1, 0(t0)
+        shli t3, t3, 1
+dv_sub: blt  a0, t1, dv_digit
+        sub  a0, a0, t1
+        addi t3, t3, 1
+        j    dv_sub
+dv_sign: mv  a1, a0
+        mv   a0, t3
+        beqz t5, dv_r
+        neg  a0, a0
+dv_r:   beqz t6, dv_x
+        neg  a1, a1
+dv_x:   ret
+
+; strcmp: a0, a1 = strings -> a0 = 0 if they are the same. Changes t0, t1.
+strcmp: ld   t0, 0(a0)
+        ld   t1, 0(a1)
+        bne  t0, t1, sq_ne
+        beqz t0, sq_eq
+        addi a0, a0, 1
+        addi a1, a1, 1
+        j    strcmp
+sq_eq:  li   a0, 0
+        ret
+sq_ne:  li   a0, 1
+        ret
+
+; strcmp_t: a0 = plain string, a1 = packed string (.tstring)
+; -> a0 = 0 if they hold the same text. Changes t0..t5.
+strcmp_t: ld t2, 0(a1)              ; t2 = packed word
+        li   t3, 3                  ; t3 = characters left in it
+tc_char: shri t4, t2, 6             ; t5 = its lowest tryte
+        shli t5, t4, 6
+        sub  t5, t2, t5
+        mv   t2, t4
+        ld   t0, 0(a0)
+        bne  t0, t5, sq_ne
+        beqz t0, sq_eq
+        addi a0, a0, 1
+        addi t3, t3, -1
+        bnez t3, tc_char
+        addi a1, a1, 1
+        j    strcmp_t
+
+; putt: a0 = address of a packed string (.tstring): 3 characters per word.
+putt:   addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        mv   s0, a0
+pt_word: ld  s1, 0(s0)
+        li   s2, 3
+pt_char: shri t0, s1, 6
+        shli t1, t0, 6
+        sub  a0, s1, t1             ; a0 = lowest tryte
+        mv   s1, t0
+        beqz a0, pt_done
+        call putc
+        addi s2, s2, -1
+        bnez s2, pt_char
+        addi s0, s0, 1
+        j    pt_word
+pt_done: ld  ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+
+; tname: a0 = a packed name (15 characters at most) -> symname, 5 words.
+tname:  li   t0, symname
+        li   t1, 5
+tn_copy: ld  t2, 0(a0)
+        st   t2, 0(t0)
+        addi t0, t0, 1
+        addi a0, a0, 1
+        addi t1, t1, -1
+        li   t3, 265720             ; a word with 3 characters is bigger than this
+        bgt  t2, t3, tn_more
+        li   t3, -265720
+        blt  t2, t3, tn_more
+tn_zero: beqz t1, tn_done           ; the name ended: clear the rest
+        st   zero, 0(t0)
+        addi t0, t0, 1
+        addi t1, t1, -1
+        j    tn_zero
+tn_more: bnez t1, tn_copy
+tn_done: ret
+
+; upper: a0 = string, changed in place to capital letters.
+upper:  ld   t0, 0(a0)
+        beqz t0, up_done
+        li   t1, 97
+        blt  t0, t1, up_next
+        li   t1, 122
+        bgt  t0, t1, up_next
+        addi t0, t0, -32
+        st   t0, 0(a0)
+up_next: addi a0, a0, 1
+        j    upper
+up_done: ret
+
+; hasdot: a0 = string -> a0 = 1 if it contains a '.', else 0.
+hasdot: ld   t0, 0(a0)
+        beqz t0, hd_no
+        li   t1, 46
+        beq  t0, t1, hd_yes
+        addi a0, a0, 1
+        j    hasdot
+hd_no:  li   a0, 0
+        ret
+hd_yes: li   a0, 1
+        ret
+
+; mkname: a0 = file name, a1 = extension such as ".EXE" -> a0 = namebuf with
+; the name up to its '.' (at most 16 characters) and the extension.
+mkname: li   t0, namebuf
+        li   t2, 16
+mk_copy: ld  t1, 0(a0)
+        beqz t1, mk_ext
+        li   t3, 46
+        beq  t1, t3, mk_ext
+        beqz t2, mk_ext
+        st   t1, 0(t0)
+        addi t0, t0, 1
+        addi a0, a0, 1
+        addi t2, t2, -1
+        j    mk_copy
+mk_ext: ld   t1, 0(a1)
+        st   t1, 0(t0)
+        beqz t1, mk_done
+        addi t0, t0, 1
+        addi a1, a1, 1
+        j    mk_ext
+mk_done: li  a0, namebuf
+        ret
+
+; skipws: a0 = pointer -> a0 = first character that is not a space or tab.
+skipws: ld   t0, 0(a0)
+        li   t1, 32
+        beq  t0, t1, sk_next
+        li   t1, 9
+        beq  t0, t1, sk_next
+        ret
+sk_next: addi a0, a0, 1
+        j    skipws
+
+; isword: a0 = character -> a0 = 1 for a letter, digit or '_', else 0.
+isword: li   t0, 95
+        beq  a0, t0, iw_yes
+        li   t0, 48
+        blt  a0, t0, iw_no
+        li   t0, 57
+        ble  a0, t0, iw_yes
+        li   t0, 65
+        blt  a0, t0, iw_no
+        li   t0, 90
+        ble  a0, t0, iw_yes
+        li   t0, 97
+        blt  a0, t0, iw_no
+        li   t0, 122
+        ble  a0, t0, iw_yes
+iw_no:  li   a0, 0
+        ret
+iw_yes: li   a0, 1
+        ret
+
+; ---------------------------------------------------------------- disk
+; The disk is reached through two ports: DISK_ADDR (the position) and
+; DISK_DATA (the word there; each read or write moves the position on by one).
+
+; fat_get: a0 = sector -> a0 = its FAT word. Changes t0, t1.
+fat_get: li  t0, DISK_ADDR
+        addi t1, a0, FAT_BASE
+        st   t1, 0(t0)
+        li   t0, DISK_DATA
+        ld   a0, 0(t0)
+        ret
+
+; fat_set: a0 = sector, a1 = its new FAT word. Changes t0, t1.
+fat_set: li  t0, DISK_ADDR
+        addi t1, a0, FAT_BASE
+        st   t1, 0(t0)
+        li   t0, DISK_DATA
+        st   a1, 0(t0)
+        ret
+
+; seek_sector: a0 = sector: the disk position goes to its first word.
+seek_sector: li t0, SECTOR
+        mul  t1, a0, t0
+        li   t0, DISK_ADDR
+        st   t1, 0(t0)
+        ret
+
+; ent_read: a0 = directory entry (0..26) -> its 9 words in ent.
+ent_read: shli t1, a0, 2            ; 9 words per entry
+        addi t1, t1, DIR_BASE
+        li   t0, DISK_ADDR
+        st   t1, 0(t0)
+        li   t0, DISK_DATA
+        li   t2, ent
+        li   t3, 9
+et_r:   ld   t4, 0(t0)
+        st   t4, 0(t2)
+        addi t2, t2, 1
+        addi t3, t3, -1
+        bnez t3, et_r
+        ret
+
+; ent_write: a0 = directory entry <- the 9 words in ent.
+ent_write: shli t1, a0, 2
+        addi t1, t1, DIR_BASE
+        li   t0, DISK_ADDR
+        st   t1, 0(t0)
+        li   t0, DISK_DATA
+        li   t2, ent
+        li   t3, 9
+et_w:   ld   t4, 0(t2)
+        st   t4, 0(t0)
+        addi t2, t2, 1
+        addi t3, t3, -1
+        bnez t3, et_w
+        ret
+
+; ent_name: print the name in ent -> a0 = its length.
+ent_name: addi sp, sp, -6
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        st   s3, 4(sp)
+        st   s4, 5(sp)
+        li   s0, ent                ; s0 = name word
+        li   s1, 4                  ; s1 = words left
+        li   s3, 0                  ; s3 = characters printed
+nm_word: ld  s2, 0(s0)
+        li   s4, 3                  ; 3 characters per word, one per tryte
+nm_char: shri t0, s2, 6
+        shli t1, t0, 6
+        sub  a0, s2, t1             ; a0 = lowest tryte
+        mv   s2, t0
+        beqz a0, nm_skip
+        addi s3, s3, 1
+        call putc
+nm_skip: addi s4, s4, -1
+        bnez s4, nm_char
+        addi s0, s0, 1
+        addi s1, s1, -1
+        bnez s1, nm_word
+        mv   a0, s3
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        ld   s3, 4(sp)
+        ld   s4, 5(sp)
+        addi sp, sp, 6
+        ret
+
+; ---------------------------------------------------------------- file system
+; A file name is 1 to 12 characters from ! to ~ (letters made capital), packed
+; 3 per word, one per tryte, into fname (4 words).
+
+; fs_pack: a0 = name string -> fname; a0 = 0, or -1 if the name is not valid.
+fs_pack: li  t0, fname
+        st   zero, 0(t0)
+        st   zero, 1(t0)
+        st   zero, 2(t0)
+        st   zero, 3(t0)
+        li   t1, 1                  ; t1 = tryte weight: 1, 729, 729^2
+        li   t2, 0                  ; t2 = characters so far
+fp_loop: ld  t4, 0(a0)
+        beqz t4, fp_end
+        li   t5, 97
+        blt  t4, t5, fp_chk
+        li   t5, 122
+        bgt  t4, t5, fp_chk
+        addi t4, t4, -32
+fp_chk: li   t5, 33
+        blt  t4, t5, fp_bad
+        li   t5, 126
+        bgt  t4, t5, fp_bad
+        li   t5, 12
+        bge  t2, t5, fp_bad
+        mul  t5, t4, t1
+        ld   t6, 0(t0)
+        add  t6, t6, t5
+        st   t6, 0(t0)
+        addi t2, t2, 1
+        addi a0, a0, 1
+        li   t5, 531441             ; 729^2: that was the word's third character
+        beq  t1, t5, fp_word
+        li   t5, 729
+        mul  t1, t1, t5
+        j    fp_loop
+fp_word: li  t1, 1
+        addi t0, t0, 1
+        j    fp_loop
+fp_end: beqz t2, fp_bad
+        li   a0, 0
+        ret
+fp_bad: li   a0, -1
+        ret
+
+; fs_find: -> a0 = directory entry holding the name in fname (also read into
+; ent), or -1.
+fs_find: addi sp, sp, -2
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        li   s0, 0
+ff_loop: li  t0, DIR_ENTRIES
+        bge  s0, t0, ff_none
+        mv   a0, s0
+        call ent_read
+        li   t0, ent
+        li   t1, fname
+        li   t2, 4
+ff_cmp: ld   t3, 0(t0)
+        ld   t4, 0(t1)
+        bne  t3, t4, ff_next
+        addi t0, t0, 1
+        addi t1, t1, 1
+        addi t2, t2, -1
+        bnez t2, ff_cmp
+        mv   a0, s0
+        j    ff_ret
+ff_next: addi s0, s0, 1
+        j    ff_loop
+ff_none: li  a0, -1
+ff_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        addi sp, sp, 2
+        ret
+
+; fs_findname: a0 = name string -> a0 = directory entry (in ent), -1 if there
+; is no such file, -2 if the name is not valid.
+fs_findname: addi sp, sp, -1
+        st   ra, 0(sp)
+        call fs_pack
+        bltz a0, fn_bad
+        call fs_find
+        j    fn_ret
+fn_bad: li   a0, -2
+fn_ret: ld   ra, 0(sp)
+        addi sp, sp, 1
+        ret
+
+; SYS_FSIZE: a0 = name -> a0 = size in words, or -1.
+fs_size: addi sp, sp, -1
+        st   ra, 0(sp)
+        call fs_findname
+        bltz a0, fz_none
+        ld   a0, ent_size(zero)
+        j    fz_ret
+fz_none: li  a0, -1
+fz_ret: ld   ra, 0(sp)
+        addi sp, sp, 1
+        ret
+
+; ld_entry: the file in ent -> a1 = buffer, at most a2 words. -> a0 = file size.
+ld_entry: addi sp, sp, -5
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        st   s3, 4(sp)
+        ld   s3, ent_size(zero)
+        mv   s0, a1                 ; s0 = where the next word goes
+        mv   s1, s3                 ; s1 = words still to copy
+        ble  s1, a2, le_n
+        mv   s1, a2
+le_n:   ld   s2, ent_first(zero)    ; s2 = sector
+le_sec: blez s1, le_done
+        blez s2, le_done            ; (a broken chain)
+        mv   a0, s2
+        call seek_sector
+        li   t0, DISK_DATA
+        li   t2, SECTOR
+le_word: ld  t3, 0(t0)
+        st   t3, 0(s0)
+        addi s0, s0, 1
+        addi s1, s1, -1
+        beqz s1, le_done
+        addi t2, t2, -1
+        bnez t2, le_word
+        mv   a0, s2
+        call fat_get
+        mv   s2, a0
+        j    le_sec
+le_done: mv  a0, s3
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        ld   s3, 4(sp)
+        addi sp, sp, 5
+        ret
+
+; SYS_LOAD: a0 = name, a1 = buffer, a2 = most words to load
+; -> a0 = the file's size (more than a2: only a2 words were loaded), or -1.
+fs_load: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        mv   s0, a1
+        mv   s1, a2
+        call fs_findname
+        bltz a0, lo_none
+        mv   a1, s0
+        mv   a2, s1
+        call ld_entry
+        j    lo_ret
+lo_none: li  a0, -1
+lo_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+; chain_free: a0 = first sector of a file: its sectors become free.
+chain_free: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        mv   s0, a0
+        li   s1, SECTOR             ; s1 guards against a broken (looping) chain
+cf_loop: blez s0, cf_done
+        beqz s1, cf_done
+        mv   a0, s0
+        call fat_get
+        mv   a2, a0                 ; a2 = next sector
+        mv   a0, s0
+        li   a1, 0
+        call fat_set
+        mv   s0, a2
+        addi s1, s1, -1
+        j    cf_loop
+cf_done: ld  ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+; chain_len: a0 = first sector -> a0 = sectors in the chain.
+chain_len: addi sp, sp, -2
+        st   ra, 0(sp)
+        st   s1, 1(sp)
+        li   s1, 0
+cn_loop: blez a0, cn_done
+        li   t0, SECTOR
+        bge  s1, t0, cn_done
+        addi s1, s1, 1
+        call fat_get
+        j    cn_loop
+cn_done: mv  a0, s1
+        ld   ra, 0(sp)
+        ld   s1, 1(sp)
+        addi sp, sp, 2
+        ret
+
+; free_count: -> a0 = free data sectors.
+free_count: li t0, DISK_ADDR
+        li   t1, FAT_DATA
+        st   t1, 0(t0)
+        li   t0, DISK_DATA
+        li   t2, DATA_SECTORS
+        li   a0, 0
+fc_loop: ld  t3, 0(t0)
+        bnez t3, fc_next
+        addi a0, a0, 1
+fc_next: addi t2, t2, -1
+        bnez t2, fc_loop
+        ret
+
+; disk_summary: prints "3 files, 51516 words free".
+disk_summary: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        li   s0, 0                  ; s0 = entry
+        li   s1, 0                  ; s1 = files
+ds_loop: li  t0, DIR_ENTRIES
+        bge  s0, t0, ds_print
+        mv   a0, s0
+        call ent_read
+        ld   t0, ent(zero)
+        beqz t0, ds_next
+        addi s1, s1, 1
+ds_next: addi s0, s0, 1
+        j    ds_loop
+ds_print: mv a0, s1
+        call putn
+        li   a0, s_files
+        call putt
+        call free_count
+        li   t0, SECTOR
+        mul  a0, a0, t0
+        call putn
+        li   a0, s_free
+        call putt
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+; SYS_SAVE: a0 = name, a1 = buffer, a2 = words -> a0 = 0, or
+; -1 the name is not valid, -2 the directory is full, -3 the disk is full.
+; A file of that name is replaced. Sectors are taken lowest first.
+fs_save: addi sp, sp, -8
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        st   s3, 4(sp)
+        st   s4, 5(sp)
+        st   s5, 6(sp)
+        st   s6, 7(sp)
+        mv   s0, a1                 ; s0 = next word to write
+        mv   s1, a2                 ; s1 = words still to write
+        bltz s1, sv_bad
+        call fs_pack
+        bltz a0, sv_bad
+        call fs_find
+        mv   s2, a0                 ; s2 = directory entry
+        li   s3, 0                  ; s3 = sectors the old file gives back
+        bltz s2, sv_new
+        ld   a0, ent_first(zero)
+        call chain_len
+        mv   s3, a0
+        j    sv_space
+sv_new: li   s2, 0                  ; a new file: find an unused entry
+sv_find: li  t0, DIR_ENTRIES
+        bge  s2, t0, sv_dirfull
+        mv   a0, s2
+        call ent_read
+        ld   t0, ent(zero)
+        beqz t0, sv_space
+        addi s2, s2, 1
+        j    sv_find
+sv_space: addi a0, s1, 242          ; s4 = sectors needed (rounded up)
+        li   a1, SECTOR
+        call div
+        mv   s4, a0
+        call free_count
+        add  t0, a0, s3
+        bgt  s4, t0, sv_full
+        st   s1, ent_size(zero)
+        ld   a0, ent_first(zero)    ; give back the old sectors
+        call chain_free
+        st   zero, ent_first(zero)
+        li   s5, 0                  ; s5 = previous sector
+        li   s6, FIRST_DATA         ; s6 = where the search for a free sector goes on
+        addi s6, s6, -1
+sv_sec: blez s4, sv_dir
+sv_scan: addi s6, s6, 1
+        mv   a0, s6
+        call fat_get
+        bnez a0, sv_scan
+        mv   a0, s6                 ; take it: it is the last sector, for now
+        li   a1, -1
+        call fat_set
+        beqz s5, sv_first
+        mv   a0, s5                 ; the previous sector goes on here
+        mv   a1, s6
+        call fat_set
+        j    sv_data
+sv_first: st s6, ent_first(zero)
+sv_data: mv  a0, s6
+        call seek_sector
+        li   t0, DISK_DATA
+        li   t2, SECTOR
+sv_word: li  a0, 0                  ; past the end of the data: zeros
+        blez s1, sv_put
+        ld   a0, 0(s0)
+        addi s0, s0, 1
+        addi s1, s1, -1
+sv_put: st   a0, 0(t0)
+        addi t2, t2, -1
+        bnez t2, sv_word
+        mv   s5, s6
+        addi s4, s4, -1
+        j    sv_sec
+sv_dir: li   t0, fname              ; the directory entry
+        li   t1, ent
+        ld   t2, 0(t0)
+        st   t2, 0(t1)
+        ld   t2, 1(t0)
+        st   t2, 1(t1)
+        ld   t2, 2(t0)
+        st   t2, 2(t1)
+        ld   t2, 3(t0)
+        st   t2, 3(t1)
+        li   t1, ent_pad
+        st   zero, 0(t1)
+        st   zero, 1(t1)
+        st   zero, 2(t1)
+        mv   a0, s2
+        call ent_write
+        li   a0, 0
+        j    sv_ret
+sv_bad: li   a0, -1
+        j    sv_ret
+sv_dirfull: li a0, -2
+        j    sv_ret
+sv_full: li  a0, -3
+sv_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        ld   s3, 4(sp)
+        ld   s4, 5(sp)
+        ld   s5, 6(sp)
+        ld   s6, 7(sp)
+        addi sp, sp, 8
+        ret
+
+; SYS_DELETE: a0 = name -> a0 = 0, or -1 if there is no such file.
+fs_delete: addi sp, sp, -2
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        call fs_findname
+        bltz a0, fd_none
+        mv   s0, a0
+        ld   a0, ent_first(zero)
+        call chain_free
+        li   t0, ent
+        li   t1, 9
+fd_clear: st zero, 0(t0)
+        addi t0, t0, 1
+        addi t1, t1, -1
+        bnez t1, fd_clear
+        mv   a0, s0
+        call ent_write
+        li   a0, 0
+        j    fd_ret
+fd_none: li  a0, -1
+fd_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        addi sp, sp, 2
+        ret
+
+; fs_rename: a0 = old name, a1 = new name -> a0 = 0, or -1 no such file,
+; -2 the new name is not valid, -3 a file has the new name already.
+fs_rename: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        mv   s0, a0
+        mv   a0, a1
+        call fs_pack
+        bltz a0, fr_bad
+        call fs_find
+        bgez a0, fr_exists
+        li   t0, fname              ; keep the packed new name
+        li   t1, newname
+        ld   t2, 0(t0)
+        st   t2, 0(t1)
+        ld   t2, 1(t0)
+        st   t2, 1(t1)
+        ld   t2, 2(t0)
+        st   t2, 2(t1)
+        ld   t2, 3(t0)
+        st   t2, 3(t1)
+        mv   a0, s0
+        call fs_findname
+        bltz a0, fr_none
+        mv   s1, a0
+        li   t0, newname
+        li   t1, ent
+        ld   t2, 0(t0)
+        st   t2, 0(t1)
+        ld   t2, 1(t0)
+        st   t2, 1(t1)
+        ld   t2, 2(t0)
+        st   t2, 2(t1)
+        ld   t2, 3(t0)
+        st   t2, 3(t1)
+        mv   a0, s1
+        call ent_write
+        li   a0, 0
+        j    fr_ret
+fr_none: li  a0, -1
+        j    fr_ret
+fr_bad: li   a0, -2
+        j    fr_ret
+fr_exists: li a0, -3
+fr_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+
+; Reading a file one word at a time (TYPE, and the assembler reading source).
+; rd_open: a0 = directory entry: start reading that file.
+rd_open: addi sp, sp, -1
+        st   ra, 0(sp)
+        call ent_read
+        ld   t0, ent_size(zero)
+        st   t0, rd_size(zero)
+        ld   t0, ent_first(zero)
+        st   t0, rd_first(zero)
+        ld   ra, 0(sp)
+        addi sp, sp, 1
+; rd_rewind: back to the start of the file.
+rd_rewind: ld t0, rd_size(zero)
+        st   t0, rd_left(zero)
+        ld   t0, rd_first(zero)
+        st   t0, rd_sec(zero)
+        st   zero, rd_off(zero)
+        ret
+
+; rd_getc: -> a0 = next word of the file, or 0 at the end.
+rd_getc: ld  t0, rd_left(zero)
+        beqz t0, rg_end
+        addi t0, t0, -1
+        st   t0, rd_left(zero)
+        ld   t1, rd_off(zero)
+        li   t2, SECTOR
+        blt  t1, t2, rg_get
+        addi sp, sp, -1             ; end of a sector: on to the next one
+        st   ra, 0(sp)
+        ld   a0, rd_sec(zero)
+        call fat_get
+        st   a0, rd_sec(zero)
+        ld   ra, 0(sp)
+        addi sp, sp, 1
+        li   t1, 0
+        blez a0, rg_broken
+rg_get: addi t2, t1, 1
+        st   t2, rd_off(zero)
+        ld   t3, rd_sec(zero)
+        li   t4, SECTOR
+        mul  t3, t3, t4
+        add  t3, t3, t1
+        li   t0, DISK_ADDR
+        st   t3, 0(t0)
+        li   t0, DISK_DATA
+        ld   a0, 0(t0)
+        ret
+rg_broken: st zero, rd_left(zero)
+rg_end: li   a0, 0
+        ret
+
+; ===========================================================================
+; The assembler: the same language as trisc.py, two passes over a source file
+; on the disk. Code goes to PROG_START and up. Names (labels and .equ) go in a
+; table that grows down from prog_end, so code and names share the space:
+; 7 words each = name (5 words, 15 characters at most, packed 3 per word),
+; value, kind (1 label, 2 constant, 3 constant not yet defined in pass 2,
+; 4 predefined).
+; ===========================================================================
+
+; asm: a0 = directory entry of the source -> a0 = 0 (code at PROG_START up to
+; asm_end) or -1 (the error has been printed).
+asm:    addi sp, sp, -7
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        st   s3, 4(sp)
+        st   s4, 5(sp)
+        st   s5, 6(sp)
+        st   sp, asm_sp(zero)       ; an error comes straight back here
+        call rd_open
+        call sym_init
+        li   t0, 1
+        st   t0, asm_pass(zero)
+        call asm_pass_run
+        call sym_hide
+        li   t0, 2
+        st   t0, asm_pass(zero)
+        call asm_pass_run
+        li   a0, 0
+asm_out: ld  ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        ld   s3, 4(sp)
+        ld   s4, 5(sp)
+        ld   s5, 6(sp)
+        addi sp, sp, 7
+        ret
+
+; asm_err: a0 = message, a1 = 0 or the text it is about. Prints
+; "line 12: message 'text'" and leaves the assembler.
+asm_err: mv  s0, a0
+        mv   s1, a1
+        ld   t0, cur_x(zero)
+        beqz t0, ae_col
+        call newline
+ae_col: li   a0, C_ERR
+        li   a1, C_BG
+        li   a2, C_ERRDIM
+        call setcolor
+        li   a0, s_line
+        call putt
+        ld   a0, asm_lineno(zero)
+        call putn
+        li   a0, s_colon
+        call putt
+        mv   a0, s0
+        call putt
+        beqz s1, ae_nl
+        li   a0, s_quote1
+        call putt
+        mv   a0, s1
+        call puts
+        li   a0, 39                 ; '
+        call putc
+ae_nl:  li   a0, 10
+        call putc
+        call normal
+        ld   sp, asm_sp(zero)
+        li   a0, -1
+        j    asm_out
+
+; asm_pass_run: one pass over the source.
+asm_pass_run: addi sp, sp, -1
+        st   ra, 0(sp)
+        call rd_rewind
+        li   t0, PROG_START
+        st   t0, asm_lc(zero)
+        st   zero, asm_lineno(zero)
+ap_line: ld  t0, asm_lineno(zero)
+        addi t0, t0, 1
+        st   t0, asm_lineno(zero)
+        li   a0, aline
+        call rd_line
+        bltz a0, ap_end
+        call asm_line
+        j    ap_line
+ap_end: ld   t0, asm_lc(zero)
+        st   t0, asm_end(zero)
+        ld   ra, 0(sp)
+        addi sp, sp, 1
+        ret
+
+; rd_line: a0 = buffer -> the next line of the file (without its newline,
+; 0-terminated); a0 = its length, or -1 at the end of the file.
+rd_line: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        mv   s0, a0
+        li   s1, 0
+fl_char: call rd_getc
+        beqz a0, fl_eof
+        li   t0, 10
+        beq  a0, t0, fl_end
+        li   t0, 13
+        beq  a0, t0, fl_char
+        li   t0, LINE_MAX
+        bge  s1, t0, fl_long
+        add  t0, s0, s1
+        st   a0, 0(t0)
+        addi s1, s1, 1
+        j    fl_char
+fl_eof: bnez s1, fl_end
+        li   a0, -1
+        j    fl_ret
+fl_end: add  t0, s0, s1
+        st   zero, 0(t0)
+        mv   a0, s1
+fl_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+fl_long: li  a0, e_long
+        li   a1, 0
+        j    asm_err
+
+; asm_line: assemble the line in aline.
+asm_line: addi sp, sp, -7
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        st   s3, 4(sp)
+        st   s4, 5(sp)
+        st   s5, 6(sp)
+        li   s0, aline              ; s0 = where we are
+al_label: mv a0, s0
+        call skipws
+        mv   s0, a0
+        ld   t0, 0(s0)
+        beqz t0, al_done
+        li   t1, 59                 ; ';' and '#' start a comment
+        beq  t0, t1, al_done
+        li   t1, 35
+        beq  t0, t1, al_done
+        mv   s1, s0                 ; s1 = end of the first word
+al_scan: ld  a0, 0(s1)
+        li   t1, 46                 ; '.'
+        beq  a0, t1, al_more
+        call isword
+        beqz a0, al_end
+al_more: addi s1, s1, 1
+        j    al_scan
+al_end: beq  s1, s0, al_syntax
+        ld   t0, 0(s1)
+        li   t1, 58                 ; ':' after it: a label
+        bne  t0, t1, al_mnem
+        st   zero, 0(s1)
+        mv   a0, s0
+        call pack_ident
+        bne  a0, s1, al_badlabel
+        mv   a0, s0
+        call def_label
+        addi s0, s1, 1
+        j    al_label
+al_mnem: ld  t0, 0(s1)              ; the instruction must end at a space or the end
+        beqz t0, al_mok
+        li   t1, 32
+        beq  t0, t1, al_mok
+        li   t1, 9
+        beq  t0, t1, al_mok
+        li   t1, 59
+        beq  t0, t1, al_mok
+        li   t1, 35
+        beq  t0, t1, al_mok
+        j    al_unknown
+al_mok: sub  t0, s1, s0
+        li   t1, 8
+        bgt  t0, t1, al_unknown
+        li   t2, mnbuf              ; copy it in small letters
+        mv   t3, s0
+al_copy: beq t3, s1, al_copied
+        ld   t4, 0(t3)
+        li   t5, 65
+        blt  t4, t5, al_cs
+        li   t5, 90
+        bgt  t4, t5, al_cs
+        addi t4, t4, 32
+al_cs:  st   t4, 0(t2)
+        addi t2, t2, 1
+        addi t3, t3, 1
+        j    al_copy
+al_copied: st zero, 0(t2)
+        li   s2, itab               ; look it up
+al_find: ld  a1, 0(s2)
+        beqz a1, al_unknown
+        li   a0, mnbuf
+        call strcmp_t
+        beqz a0, al_found
+        addi s2, s2, 4
+        j    al_find
+al_found: ld t0, 1(s2)
+        ld   a0, 2(s2)
+        li   t1, h_string           ; .string and .tstring read their own text
+        beq  t0, t1, h_string
+        mv   a0, s1
+        call split_args
+        li   s3, asm_argv           ; s3 = the operands, for the handlers
+        ld   t0, 1(s2)
+        ld   a0, 2(s2)
+        ld   a1, 3(s2)
+        jalr zero, t0, 0            ; the handler ends with  j al_done
+al_done: ld  ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        ld   s3, 4(sp)
+        ld   s4, 5(sp)
+        ld   s5, 6(sp)
+        addi sp, sp, 7
+        ret
+al_unknown: st zero, 0(s1)
+        li   a0, e_unknown
+        mv   a1, s0
+        j    asm_err
+al_syntax: li a0, e_syntax
+        li   a1, 0
+        j    asm_err
+al_badlabel: li a0, e_label
+        mv   a1, s0
+        j    asm_err
+
+; split_args: a0 = text after the instruction -> asm_argv, asm_argc: the
+; operands, split at commas, spaces trimmed, each ending with a 0.
+split_args: li t5, asm_argv
+        li   t6, 0                  ; t6 = count
+        mv   t0, a0
+ag_arg: ld   t1, 0(t0)
+        li   t2, 32
+        beq  t1, t2, ag_skip
+        li   t2, 9
+        beq  t1, t2, ag_skip
+        bnez t6, ag_new             ; after a comma there is always an operand
+        beqz t1, ag_done
+        li   t2, 59
+        beq  t1, t2, ag_done
+        li   t2, 35
+        beq  t1, t2, ag_done
+        j    ag_new
+ag_skip: addi t0, t0, 1
+        j    ag_arg
+ag_new: li   t2, ARG_MAX
+        bge  t6, t2, ag_many
+        add  t2, t5, t6
+        st   t0, 0(t2)
+        addi t6, t6, 1
+        mv   t3, t0                 ; t3 = just after the last non-space
+ag_scan: ld  t1, 0(t0)
+        beqz t1, ag_last
+        li   t2, 59
+        beq  t1, t2, ag_last
+        li   t2, 35
+        beq  t1, t2, ag_last
+        li   t2, 44                 ; ','
+        beq  t1, t2, ag_comma
+        addi t0, t0, 1
+        li   t2, 32
+        beq  t1, t2, ag_scan
+        li   t2, 9
+        beq  t1, t2, ag_scan
+        mv   t3, t0
+        j    ag_scan
+ag_comma: st zero, 0(t3)
+        addi t0, t0, 1
+        j    ag_arg
+ag_last: st  zero, 0(t3)
+ag_done: st  t6, asm_argc(zero)
+        ret
+ag_many: li  a0, e_many
+        li   a1, 0
+        j    asm_err
+
+; nargs: a0 = the number of operands the instruction needs.
+nargs:  ld   t0, asm_argc(zero)
+        bne  a0, t0, na_bad
+        ret
+na_bad: li   a0, e_nargs
+        li   a1, 0
+        j    asm_err
+
+; ---------------------------------------------------------------- names
+; pack_ident: a0 = text -> symname = the name at its start (letters, digits,
+; '_'); a0 = the first character after it.
+pack_ident: addi sp, sp, -5
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        st   s3, 4(sp)
+        mv   s0, a0                 ; s0 = next character
+        li   t0, symname
+        st   zero, 0(t0)
+        st   zero, 1(t0)
+        st   zero, 2(t0)
+        st   zero, 3(t0)
+        st   zero, 4(t0)
+        li   s1, symname            ; s1 = word being filled
+        li   s2, 1                  ; s2 = tryte weight
+        li   s3, 0                  ; s3 = length
+pk_loop: ld  a0, 0(s0)
+        call isword
+        beqz a0, pk_end
+        li   t0, 15
+        bge  s3, t0, pk_long
+        ld   t1, 0(s0)
+        mul  t1, t1, s2
+        ld   t2, 0(s1)
+        add  t2, t2, t1
+        st   t2, 0(s1)
+        addi s0, s0, 1
+        addi s3, s3, 1
+        li   t0, 531441
+        beq  s2, t0, pk_word
+        li   t0, 729
+        mul  s2, s2, t0
+        j    pk_loop
+pk_word: li  s2, 1
+        addi s1, s1, 1
+        j    pk_loop
+pk_end: beqz s3, pk_empty
+        mv   a0, s0
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        ld   s3, 4(sp)
+        addi sp, sp, 5
+        ret
+pk_long: li  a0, e_name
+        li   a1, 0
+        j    asm_err
+pk_empty: li a0, e_operand
+        li   a1, 0
+        j    asm_err
+
+; sym_find: -> a0 = the table entry for symname, or 0.
+sym_find: ld t0, prog_end(zero)
+        ld   t1, sym_n(zero)
+        li   t2, symname
+sf_loop: beqz t1, sf_none
+        addi t0, t0, -7
+        ld   t3, 0(t0)
+        ld   t4, 0(t2)
+        bne  t3, t4, sf_next
+        ld   t3, 1(t0)
+        ld   t4, 1(t2)
+        bne  t3, t4, sf_next
+        ld   t3, 2(t0)
+        ld   t4, 2(t2)
+        bne  t3, t4, sf_next
+        ld   t3, 3(t0)
+        ld   t4, 3(t2)
+        bne  t3, t4, sf_next
+        ld   t3, 4(t0)
+        ld   t4, 4(t2)
+        bne  t3, t4, sf_next
+        mv   a0, t0
+        ret
+sf_next: addi t1, t1, -1
+        j    sf_loop
+sf_none: li  a0, 0
+        ret
+
+; sym_add: symname, a1 = value, a2 = kind -> a new entry, below the others.
+sym_add: ld  t1, sym_n(zero)
+        addi t2, t1, 1
+        li   t0, -7
+        mul  t2, t2, t0
+        ld   t0, prog_end(zero)
+        add  t0, t0, t2             ; t0 = the new entry
+        ld   t2, asm_lc(zero)
+        ble  t0, t2, sy_full        ; it would run into the code
+        st   t0, sym_low(zero)
+        li   t2, symname
+        ld   t3, 0(t2)
+        st   t3, 0(t0)
+        ld   t3, 1(t2)
+        st   t3, 1(t0)
+        ld   t3, 2(t2)
+        st   t3, 2(t0)
+        ld   t3, 3(t2)
+        st   t3, 3(t0)
+        ld   t3, 4(t2)
+        st   t3, 4(t0)
+        st   a1, 5(t0)
+        st   a2, 6(t0)
+        addi t1, t1, 1
+        st   t1, sym_n(zero)
+        ret
+sy_full: li  a0, e_full
+        li   a1, 0
+        j    asm_err
+
+; sym_init: an empty table with the predefined names.
+sym_init: addi sp, sp, -2
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   zero, sym_n(zero)
+        ld   t0, prog_end(zero)
+        st   t0, sym_low(zero)
+        li   t0, PROG_START         ; (the code starts again too)
+        st   t0, asm_lc(zero)
+        li   s0, predef             ; name, value
+si_fixed: ld a0, 0(s0)
+        beqz a0, si_rt
+        call tname
+        ld   a1, 1(s0)
+        li   a2, 4
+        call sym_add
+        addi s0, s0, 2
+        j    si_fixed
+si_rt:  li   s0, rtdef              ; name, address of the variable with the value
+si_var: ld   a0, 0(s0)
+        beqz a0, si_done
+        call tname
+        ld   t0, 1(s0)
+        ld   a1, 0(t0)
+        li   a2, 4
+        call sym_add
+        addi s0, s0, 2
+        j    si_var
+si_done: ld  ra, 0(sp)
+        ld   s0, 1(sp)
+        addi sp, sp, 2
+        ret
+
+; sym_hide: before pass 2, constants (.equ) are hidden again until their line,
+; as in pass 1: a constant can only be used after it is defined.
+sym_hide: ld t0, sym_low(zero)
+        ld   t1, sym_n(zero)
+        li   t3, 2
+        li   t4, 3
+sh_loop: beqz t1, sh_done
+        ld   t2, 6(t0)
+        bne  t2, t3, sh_next
+        st   t4, 6(t0)
+sh_next: addi t0, t0, 7
+        addi t1, t1, -1
+        j    sh_loop
+sh_done: ret
+
+; def_label: symname = a label at asm_lc (pass 1). a0 = its text, for errors.
+def_label: ld t0, asm_pass(zero)
+        li   t1, 1
+        bne  t0, t1, dl_ret
+        addi sp, sp, -2
+        st   ra, 0(sp)
+        st   a0, 1(sp)
+        call sym_find
+        bnez a0, dl_twice
+        ld   a1, asm_lc(zero)
+        li   a2, 1
+        call sym_add
+        ld   ra, 0(sp)
+        addi sp, sp, 2
+dl_ret: ret
+dl_twice: li a0, e_twice
+        ld   a1, 1(sp)
+        j    asm_err
+
+; ---------------------------------------------------------------- operands
+; parse_num: a0 = text of digits -> a0 = its value.
+parse_num: mv t1, a0
+        li   t0, 0
+nu_loop: ld  t2, 0(t1)
+        beqz t2, nu_done
+        addi t2, t2, -48
+        bltz t2, nu_bad
+        li   t3, 9
+        bgt  t2, t3, nu_bad
+        li   t3, 19371024           ; more would not fit in a word
+        bgt  t0, t3, nu_big
+        li   t3, 10
+        mul  t0, t0, t3
+        add  t0, t0, t2
+        bltz t0, nu_big             ; went past the largest word
+        addi t1, t1, 1
+        j    nu_loop
+nu_done: mv  a0, t0
+        ret
+nu_bad: mv   a1, a0
+        li   a0, e_number
+        j    asm_err
+nu_big: mv   a1, a0
+        li   a0, e_big
+        j    asm_err
+
+; asm_val: a0 = operand text: a number or a name, maybe with '-' before it
+; -> a0 = value, a1 = kind: 0 number, 1 label, 2 constant, -1 not defined yet
+; (pass 1 only; in pass 2 that is an error).
+asm_val: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        mv   s2, a0                 ; s2 = the whole text, for errors
+        mv   s0, a0                 ; s0 = after the sign
+        li   s1, 0                  ; s1 = 1 if negative
+        ld   t0, 0(s0)
+        li   t1, 45
+        bne  t0, t1, av_body
+        li   s1, 1
+        addi s0, s0, 1
+av_body: ld  a0, 0(s0)
+        li   t1, 48
+        blt  a0, t1, av_name
+        li   t1, 57
+        bgt  a0, t1, av_name
+        mv   a0, s0                 ; a number
+        call parse_num
+        li   a1, 0
+        j    av_sign
+av_name: call isword
+        beqz a0, av_bad
+        mv   a0, s0
+        call pack_ident
+        ld   t0, 0(a0)
+        bnez t0, av_bad
+        call sym_find
+        beqz a0, av_undef
+        ld   a1, 6(a0)
+        li   t0, 3
+        beq  a1, t0, av_undef
+        ld   a0, 5(a0)
+        li   t0, 4
+        bne  a1, t0, av_sign
+        li   a1, 2                  ; predefined names are constants
+        j    av_sign
+av_undef: ld t0, asm_pass(zero)
+        li   t1, 2
+        beq  t0, t1, av_err
+        li   a0, 0
+        li   a1, -1
+av_sign: beqz s1, av_ret
+        neg  a0, a0
+av_ret: ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+av_bad: li   a0, e_operand
+        mv   a1, s2
+        j    asm_err
+av_err: li   a0, e_undef
+        mv   a1, s2
+        j    asm_err
+
+; asm_known: like asm_val, but the value must be known already (.equ, .org,
+; .space).
+asm_known: addi sp, sp, -2
+        st   ra, 0(sp)
+        st   a0, 1(sp)
+        call asm_val
+        li   t0, -1
+        beq  a1, t0, ak_bad
+        ld   ra, 0(sp)
+        addi sp, sp, 2
+        ret
+ak_bad: li   a0, e_notyet
+        ld   a1, 1(sp)
+        j    asm_err
+
+; asm_reg: a0 = register name -> a0 = its 3-trit field value.
+asm_reg: addi sp, sp, -3
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        mv   s0, a0
+        li   s1, 0                  ; s1 = register number
+ar_loop: li  t0, 27
+        bge  s1, t0, ar_x
+        li   t0, regnames
+        add  t0, t0, s1
+        ld   a1, 0(t0)
+        mv   a0, s0
+        call strcmp_t
+        beqz a0, ar_got
+        addi s1, s1, 1
+        j    ar_loop
+ar_x:   ld   t0, 0(s0)              ; x0 .. x26
+        li   t1, 120
+        bne  t0, t1, ar_bad
+        ld   t0, 1(s0)
+        beqz t0, ar_bad
+        li   s1, 0
+        addi t2, s0, 1
+ar_digit: ld t0, 0(t2)
+        beqz t0, ar_xok
+        addi t0, t0, -48
+        bltz t0, ar_bad
+        li   t1, 9
+        bgt  t0, t1, ar_bad
+        li   t1, 10
+        mul  s1, s1, t1
+        add  s1, s1, t0
+        li   t1, 26
+        bgt  s1, t1, ar_bad
+        addi t2, t2, 1
+        j    ar_digit
+ar_xok: ld   t0, 1(s0)              ; no leading zeros (x05 is not a name)
+        li   t1, 48
+        bne  t0, t1, ar_got
+        ld   t0, 2(s0)
+        bnez t0, ar_bad
+ar_got: li   t0, regvals
+        add  t0, t0, s1
+        ld   a0, 0(t0)
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        addi sp, sp, 3
+        ret
+ar_bad: li   a0, e_reg
+        mv   a1, s0
+        j    asm_err
+
+; asm_mem: a0 = "offset(register)" -> a0 = register field, a1 = offset.
+asm_mem: addi sp, sp, -4
+        st   ra, 0(sp)
+        st   s0, 1(sp)
+        st   s1, 2(sp)
+        st   s2, 3(sp)
+        mv   s0, a0
+        mv   s1, a0
+am_open: ld  t0, 0(s1)
+        beqz t0, am_bad
+        li   t1, 40                 ; '('
+        beq  t0, t1, am_reg
+        addi s1, s1, 1
+        j    am_open
+am_reg: st   zero, 0(s1)            ; offset text ends here
+        addi s1, s1, 1
+        mv   s2, s1
+am_close: ld t0, 0(s2)
+        beqz t0, am_bad
+        li   t1, 41                 ; ')'
+        beq  t0, t1, am_end
+        addi s2, s2, 1
+        j    am_close
+am_end: ld   t0, 1(s2)              ; nothing may follow the ')'
+        bnez t0, am_bad
+        st   zero, 0(s2)
+        mv   a0, s1
+        call asm_reg
+        mv   s1, a0
+        li   s2, 0
+        ld   t0, 0(s0)
+        beqz t0, am_ret             ; no offset: 0
+        mv   a0, s0
+        call asm_val
+        mv   s2, a0
+am_ret: mv   a0, s1
+        mv   a1, s2
+        ld   ra, 0(sp)
+        ld   s0, 1(sp)
+        ld   s1, 2(sp)
+        ld   s2, 3(sp)
+        addi sp, sp, 4
+        ret
+am_bad: li   a0, e_mem
+        mv   a1, s0
+        j    asm_err
+
+; asm_target: a0 = branch or jump target -> a0 = offset from the next
+; instruction (a label), or the number as it is.
+asm_target: addi sp, sp, -1
+        st   ra, 0(sp)
+        call asm_val
+        li   t0, 1
+        bne  a1, t0, at_ret
+        ld   t0, asm_lc(zero)
+        addi t0, t0, 1
+        sub  a0, a0, t0
+at_ret: ld   ra, 0(sp)
+        addi sp, sp, 1
+        ret
+
+; ---------------------------------------------------------------- encoding
+; Fields:  trits 0-2 opcode, 3-5 rd (or rs1), 6-8 rs1 (or rs2), 9-17 immediate;
+; R type: 9-11 rs2, 12-14 funct.  B type: 9 cond, 10-17 offset.
+; J type: 6-17 offset.  A field is placed by shifting it left (x 3^n).
+
+; emit: a0 = word for asm_lc (written in pass 2 only). The code must stay below
+; the name table.
+emit:   ld   t0, asm_lc(zero)
+        ld   t1, sym_low(zero)
+        bge  t0, t1, em_full
+        ld   t1, asm_pass(zero)
+        li   t2, 2
+        bne  t1, t2, em_next
+        st   a0, 0(t0)
+em_next: addi t0, t0, 1
+        st   t0, asm_lc(zero)
+        ret
+em_full: li  a0, e_full
+        li   a1, 0
+        j    asm_err
+
+; enc_i: a0 = opcode, a1 = rd, a2 = rs1, a3 = immediate (-9841..9841).
+enc_i:  li   t0, 9841
+        bgt  a3, t0, ec_imm
+        li   t0, -9841
+        blt  a3, t0, ec_imm
+        shli t1, a1, 3
+        add  a0, a0, t1
+        shli t1, a2, 6
+        add  a0, a0, t1
+        shli t1, a3, 9
+        add  a0, a0, t1
+        j    emit
+ec_imm: li   a0, e_imm
+        li   a1, 0
+        j    asm_err
+
+; enc_r: a0 = funct, a1 = rd, a2 = rs1, a3 = rs2.
+enc_r:  shli t0, a0, 12
+        addi t0, t0, 1              ; opcode OP
+        shli t1, a1, 3
+        add  t0, t0, t1
+        shli t1, a2, 6
+        add  t0, t0, t1
+        shli t1, a3, 9
+        add  a0, t0, t1
+        j    emit
+
+; enc_b: a0 = opcode, a1 = rs1, a2 = rs2, a3 = cond, a4 = offset (-3280..3280).
+enc_b:  li   t0, 3280
+        bgt  a4, t0, ec_far
+        li   t0, -3280
+        blt  a4, t0, ec_far
+        shli t1, a1, 3
+        add  a0, a0, t1
+        shli t1, a2, 6
+        add  a0, a0, t1
+        shli t1, a3, 9
+        add  a0, a0, t1
+        shli t1, a4, 10
+        add  a0, a0, t1
+        j    emit
+ec_far: li   a0, e_far
+        li   a1, 0
+        j    asm_err
+
+; enc_j: a1 = rd, a4 = offset (-265720..265720).
+enc_j:  li   t0, 265720
+        bgt  a4, t0, ec_far
+        li   t0, -265720
+        blt  a4, t0, ec_far
+        li   a0, -5                 ; opcode JAL
+        shli t1, a1, 3
+        add  a0, a0, t1
+        shli t1, a4, 6
+        add  a0, a0, t1
+        j    emit
+
+; ---------------------------------------------------------------- instructions
+; Each handler is entered with a0, a1 = the two numbers from its itab line,
+; s3 = the operand list; it ends with  j al_done.
+
+h_r:    mv   s0, a0                 ; add rd, rs1, rs2 (and sub, mul, ...)
+        li   a0, 3
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        ld   a0, 1(s3)
+        call asm_reg
+        mv   s2, a0
+        ld   a0, 2(s3)
+        call asm_reg
+        mv   a3, a0
+        mv   a0, s0
+        mv   a1, s1
+        mv   a2, s2
+        call enc_r
+        j    al_done
+
+h_i:    mv   s0, a0                 ; addi rd, rs1, imm (and shli, shri, jalr)
+        li   a0, 3
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        ld   a0, 1(s3)
+        call asm_reg
+        mv   s2, a0
+        ld   a0, 2(s3)
+        call asm_val
+        mv   a3, a0
+        mv   a0, s0
+        mv   a1, s1
+        mv   a2, s2
+        call enc_i
+        j    al_done
+
+h_lui:  li   a0, 2                  ; lui rd, imm
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        ld   a0, 1(s3)
+        call asm_val
+        mv   a3, a0
+        li   a0, 2
+        mv   a1, s1
+        li   a2, 0
+        call enc_i
+        j    al_done
+
+h_mem:  mv   s0, a0                 ; ld rd, off(rs1)   st rs2, off(rs1)
+        li   a0, 2
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        ld   a0, 1(s3)
+        call asm_mem
+        mv   a2, a0
+        mv   a3, a1
+        mv   a0, s0
+        mv   a1, s1
+        call enc_i
+        j    al_done
+
+h_br:   mv   s0, a0                 ; beq rs1, rs2, target (and the others)
+        mv   s4, a1
+        li   a0, 3
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        ld   a0, 1(s3)
+        call asm_reg
+        mv   s2, a0
+        ld   a0, 2(s3)
+        call asm_target
+        mv   a4, a0
+hb_enc: mv   a0, s0
+        mv   a1, s1
+        mv   a2, s2
+        mv   a3, s4
+        call enc_b
+        j    al_done
+
+h_brz:  mv   s0, a0                 ; beqz rs, target = beq rs, zero, target
+        mv   s4, a1
+        li   a0, 2
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        li   s2, 0
+        ld   a0, 1(s3)
+        call asm_target
+        mv   a4, a0
+        j    hb_enc
+
+h_jal:  li   a0, 2                  ; jal rd, target
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        ld   a0, 1(s3)
+        call asm_target
+        mv   a4, a0
+        mv   a1, s1
+        call enc_j
+        j    al_done
+
+h_j:    mv   s1, a0                 ; j target = jal zero   call target = jal ra
+        li   a0, 1
+        call nargs
+        ld   a0, 0(s3)
+        call asm_target
+        mv   a4, a0
+        mv   a1, s1
+        call enc_j
+        j    al_done
+
+h_sys:  mv   s0, a0                 ; halt, wait
+        li   a0, 0
+        call nargs
+        li   a0, 0
+        li   a1, 0
+        li   a2, 0
+        mv   a3, s0
+        call enc_i
+        j    al_done
+
+h_print: li  a0, 1                  ; print rs
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   a2, a0
+        li   a0, 0
+        li   a1, 0
+        li   a3, 1
+        call enc_i
+        j    al_done
+
+h_nop:  li   a0, 0                  ; nop = addi zero, zero, 0
+        call nargs
+        li   a0, -1
+        li   a1, 0
+        li   a2, 0
+        li   a3, 0
+        call enc_i
+        j    al_done
+
+h_mv:   li   a0, 2                  ; mv rd, rs = addi rd, rs, 0
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        ld   a0, 1(s3)
+        call asm_reg
+        mv   a2, a0
+        li   a0, -1
+        mv   a1, s1
+        li   a3, 0
+        call enc_i
+        j    al_done
+
+h_neg:  li   a0, 2                  ; neg rd, rs = sub rd, zero, rs
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s1, a0
+        ld   a0, 1(s3)
+        call asm_reg
+        mv   a3, a0
+        li   a0, 1
+        mv   a1, s1
+        li   a2, 0
+        call enc_r
+        j    al_done
+
+h_ret:  li   a0, 0                  ; ret = jalr zero, ra, 0
+        call nargs
+        li   a0, 6
+        li   a1, 0
+        li   a2, 1
+        li   a3, 0
+        call enc_i
+        j    al_done
+
+; li rd, value: one addi if the value is a number or constant that fits in 9
+; trits; otherwise lui + addi (always for labels, as in trisc.py).
+h_li:   li   a0, 2
+        call nargs
+        ld   a0, 0(s3)
+        call asm_reg
+        mv   s0, a0
+        ld   a0, 1(s3)
+        call asm_val
+        mv   s1, a0
+        li   t0, 1
+        beq  a1, t0, hl_two
+        li   t0, -1
+        beq  a1, t0, hl_two
+        li   t0, 9841
+        bgt  s1, t0, hl_two
+        li   t0, -9841
+        blt  s1, t0, hl_two
+        li   a0, -1
+        mv   a1, s0
+        li   a2, 0
+        mv   a3, s1
+        call enc_i
+        j    al_done
+hl_two: shri s2, s1, 9              ; upper 9 trits (dropping trits rounds exactly)
+        shli t0, s2, 9
+        sub  s1, s1, t0             ; lower 9 trits
+        li   a0, 2
+        mv   a1, s0
+        li   a2, 0
+        mv   a3, s2
+        call enc_i
+        li   a0, -1
+        mv   a1, s0
+        mv   a2, s0
+        mv   a3, s1
+        call enc_i
+        j    al_done
+
+h_equ:  li   a0, 2                  ; .equ NAME, value
+        call nargs
+        ld   a0, 1(s3)
+        call asm_known
+        mv   s0, a0
+        ld   a0, 0(s3)
+        call pack_ident
+        ld   t0, 0(a0)
+        bnez t0, he_bad
+        call sym_find
+        beqz a0, he_add
+        ld   t0, 6(a0)
+        li   t1, 1
+        beq  t0, t1, he_used
+        st   s0, 5(a0)
+        li   t0, 2
+        st   t0, 6(a0)
+        j    al_done
+he_add: mv   a1, s0
+        li   a2, 2
+        call sym_add
+        j    al_done
+he_bad: li   a0, e_operand
+        ld   a1, 0(s3)
+        j    asm_err
+he_used: li  a0, e_twice
+        ld   a1, 0(s3)
+        j    asm_err
+
+h_word: ld   s0, asm_argc(zero)     ; .word a, b, ...
+        beqz s0, hw_none
+        mv   s1, s3
+hw_loop: ld  a0, 0(s1)
+        call asm_val
+        call emit
+        addi s1, s1, 1
+        addi s0, s0, -1
+        bnez s0, hw_loop
+        j    al_done
+hw_none: li  a0, e_nargs
+        li   a1, 0
+        j    asm_err
+
+h_org:  li   a0, 1                  ; .org address
+        call nargs
+        ld   a0, 0(s3)
+        call asm_known
+        ld   t0, asm_lc(zero)
+        blt  a0, t0, ho_back
+        sub  s0, a0, t0
+        j    zero_fill
+ho_back: li  a0, e_org
+        ld   a1, 0(s3)
+        j    asm_err
+
+h_space: li  a0, 1                  ; .space count
+        call nargs
+        ld   a0, 0(s3)
+        call asm_known
+        bltz a0, hs_neg
+        mv   s0, a0
+zero_fill: blez s0, al_done
+        li   a0, 0
+        call emit
+        addi s0, s0, -1
+        j    zero_fill
+hs_neg: li   a0, e_space
+        ld   a1, 0(s3)
+        j    asm_err
+
+h_string: mv s2, a0                 ; .string "text" (s2 = 0) or .tstring "text" (s2 = 1)
+        mv   a0, s1                 ; s1 = after the word .string
+        call skipws
+        mv   s0, a0
+        ld   t0, 0(s0)
+        li   t1, 34                 ; '"'
+        bne  t0, t1, hq_open
+        addi s0, s0, 1
+        li   s4, 0                  ; s4 = packed word so far (.tstring)
+        li   s5, 1                  ; s5 = weight of its next tryte
+hq_loop: ld  t0, 0(s0)
+        beqz t0, hq_close
+        li   t1, 34
+        beq  t0, t1, hq_end
+        li   t1, 92                 ; \n is a new line
+        bne  t0, t1, hq_put
+        ld   t2, 1(s0)
+        li   t1, 110
+        bne  t2, t1, hq_put
+        li   t0, 10
+        addi s0, s0, 1
+hq_put: addi s0, s0, 1
+        bnez s2, hq_pack
+        mv   a0, t0                 ; .string: one character per word
+        call emit
+        j    hq_loop
+hq_pack: mul t0, t0, s5             ; .tstring: 3 characters per word
+        add  s4, s4, t0
+        li   t1, 531441
+        beq  s5, t1, hq_full
+        li   t1, 729
+        mul  s5, s5, t1
+        j    hq_loop
+hq_full: mv  a0, s4
+        call emit
+        li   s4, 0
+        li   s5, 1
+        j    hq_loop
+hq_end: mv   a0, s4                 ; the end: a 0 word, or the last packed word
+        call emit
+        j    al_done
+hq_open: li  a0, e_string
+        li   a1, 0
+        j    asm_err
+hq_close: li a0, e_quote
+        li   a1, 0
+        j    asm_err
+
+; The instructions: name, handler, two numbers for the handler.
+; Opcodes: SYS 0, OP 1, ADDI -1, LUI 2, SHLI -2, SHRI 3, LD -3, ST 4,
+; BR -4, BRN 5, JAL -5, JALR 6. ALU functions: add 0, sub 1, mul -1, cmp 2,
+; tand -2, tor 3, shl -3, shr 4. Branch conditions: the compare result.
+itab:   .word i_add, h_r, 0, 0
+        .word i_sub, h_r, 1, 0
+        .word i_mul, h_r, -1, 0
+        .word i_cmp, h_r, 2, 0
+        .word i_tand, h_r, -2, 0
+        .word i_tor, h_r, 3, 0
+        .word i_shl, h_r, -3, 0
+        .word i_shr, h_r, 4, 0
+        .word i_addi, h_i, -1, 0
+        .word i_shli, h_i, -2, 0
+        .word i_shri, h_i, 3, 0
+        .word i_jalr, h_i, 6, 0
+        .word i_lui, h_lui, 0, 0
+        .word i_ld, h_mem, -3, 0
+        .word i_st, h_mem, 4, 0
+        .word i_beq, h_br, -4, 0
+        .word i_blt, h_br, -4, -1
+        .word i_bgt, h_br, -4, 1
+        .word i_bne, h_br, 5, 0
+        .word i_bge, h_br, 5, -1
+        .word i_ble, h_br, 5, 1
+        .word i_beqz, h_brz, -4, 0
+        .word i_bltz, h_brz, -4, -1
+        .word i_bgtz, h_brz, -4, 1
+        .word i_bnez, h_brz, 5, 0
+        .word i_bgez, h_brz, 5, -1
+        .word i_blez, h_brz, 5, 1
+        .word i_jal, h_jal, 0, 0
+        .word i_j, h_j, 0, 0
+        .word i_call, h_j, 1, 0
+        .word i_ret, h_ret, 0, 0
+        .word i_li, h_li, 0, 0
+        .word i_mv, h_mv, 0, 0
+        .word i_neg, h_neg, 0, 0
+        .word i_nop, h_nop, 0, 0
+        .word i_halt, h_sys, 0, 0
+        .word i_wait, h_sys, 2, 0
+        .word i_print, h_print, 0, 0
+        .word i_equ, h_equ, 0, 0
+        .word i_word, h_word, 0, 0
+        .word i_string, h_string, 0, 0
+        .word i_tstring, h_string, 1, 0
+        .word i_org, h_org, 0, 0
+        .word i_space, h_space, 0, 0
+        .word 0
+
+i_add:  .tstring "add"
+i_sub:  .tstring "sub"
+i_mul:  .tstring "mul"
+i_cmp:  .tstring "cmp"
+i_tand: .tstring "tand"
+i_tor:  .tstring "tor"
+i_shl:  .tstring "shl"
+i_shr:  .tstring "shr"
+i_addi: .tstring "addi"
+i_shli: .tstring "shli"
+i_shri: .tstring "shri"
+i_jalr: .tstring "jalr"
+i_lui:  .tstring "lui"
+i_ld:   .tstring "ld"
+i_st:   .tstring "st"
+i_beq:  .tstring "beq"
+i_blt:  .tstring "blt"
+i_bgt:  .tstring "bgt"
+i_bne:  .tstring "bne"
+i_bge:  .tstring "bge"
+i_ble:  .tstring "ble"
+i_beqz: .tstring "beqz"
+i_bltz: .tstring "bltz"
+i_bgtz: .tstring "bgtz"
+i_bnez: .tstring "bnez"
+i_bgez: .tstring "bgez"
+i_blez: .tstring "blez"
+i_jal:  .tstring "jal"
+i_j:    .tstring "j"
+i_call: .tstring "call"
+i_ret:  .tstring "ret"
+i_li:   .tstring "li"
+i_mv:   .tstring "mv"
+i_neg:  .tstring "neg"
+i_nop:  .tstring "nop"
+i_halt: .tstring "halt"
+i_wait: .tstring "wait"
+i_print: .tstring "print"
+i_equ:  .tstring ".equ"
+i_word: .tstring ".word"
+i_string: .tstring ".string"
+i_tstring: .tstring ".tstring"
+i_org:  .tstring ".org"
+i_space: .tstring ".space"
+
+; Registers in number order, and each number's 3-trit field value
+; (0, 1, -1, 2, -2, ...).
+regnames: .word r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13
+        .word r14, r15, r16, r17, r18, r19, r20, r21, r22, r23, r24, r25, r26
+regvals: .word 0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8
+        .word 9, -9, 10, -10, 11, -11, 12, -12, 13, -13
+r0:     .tstring "zero"
+r1:     .tstring "ra"
+r2:     .tstring "sp"
+r3:     .tstring "a0"
+r4:     .tstring "a1"
+r5:     .tstring "a2"
+r6:     .tstring "a3"
+r7:     .tstring "a4"
+r8:     .tstring "a5"
+r9:     .tstring "t0"
+r10:    .tstring "t1"
+r11:    .tstring "t2"
+r12:    .tstring "t3"
+r13:    .tstring "t4"
+r14:    .tstring "t5"
+r15:    .tstring "t6"
+r16:    .tstring "s0"
+r17:    .tstring "s1"
+r18:    .tstring "s2"
+r19:    .tstring "s3"
+r20:    .tstring "s4"
+r21:    .tstring "s5"
+r22:    .tstring "s6"
+r23:    .tstring "s7"
+r24:    .tstring "s8"
+r25:    .tstring "s9"
+r26:    .tstring "s10"
+
+; Predefined names whose value depends on the machine: name, variable.
+rtdef:  .word n_scr_w, scr_w
+        .word n_scr_h, scr_h
+        .word n_scr_size, scr_size
+        .word n_scr_cx, scr_cx
+        .word n_scr_cy, scr_cy
+        .word n_ram, mem_size
+        .word n_prog_end, prog_end
+        .word 0
+n_scr_w: .tstring "SCREEN_W"
+n_scr_h: .tstring "SCREEN_H"
+n_scr_size: .tstring "SCREEN_SIZE"
+n_scr_cx: .tstring "SCREEN_CX"
+n_scr_cy: .tstring "SCREEN_CY"
+n_ram:  .tstring "RAM_WORDS"
+n_prog_end: .tstring "PROG_END"
+
+; ---------------------------------------------------------------- shell data
+; Commands: name, routine, 1 if it needs the file system, 2 if also its
+; words are file names (made capital letters).
+cmds:   .word k_dir, cmd_dir, 1
+        .word k_type, cmd_type, 2
+        .word k_write, cmd_write, 2
+        .word k_copy, cmd_copy, 2
+        .word k_ren, cmd_ren, 2
+        .word k_del, cmd_del, 2
+        .word k_erase, cmd_del, 2
+        .word k_run, cmd_run, 1
+        .word k_asm, cmd_asm, 2
+        .word k_echo, cmd_echo, 0
+        .word k_mem, cmd_mem, 0
+        .word k_cls, cmd_cls, 0
+        .word k_ver, cmd_ver, 0
+        .word k_help, cmd_help, 0
+        .word 0
+k_dir:   .tstring "DIR"
+k_type:  .tstring "TYPE"
+k_write: .tstring "WRITE"
+k_copy:  .tstring "COPY"
+k_ren:   .tstring "REN"
+k_del:   .tstring "DEL"
+k_erase: .tstring "ERASE"
+k_run:   .tstring "RUN"
+k_asm:   .tstring "ASM"
+k_echo:  .tstring "ECHO"
+k_mem:   .tstring "MEM"
+k_cls:   .tstring "CLS"
+k_ver:   .tstring "VER"
+k_help:  .tstring "HELP"
+x_exe:   .string ".EXE"
+x_tasm:  .string ".TASM"
+
+; ---------------------------------------------------------------- variables
+scr_w:      .word 0                 ; screen size in pixels
+scr_h:      .word 0
+scr_size:   .word 0
+scr_cx:     .word 0                 ; its centre
+scr_cy:     .word 0
+cols:       .word 0                 ; screen size in characters
+rows:       .word 0
+line_words: .word 0                 ; pixels in one line of text (scr_w * CELL_H)
+line_max:   .word 0                 ; longest input line
+mem_size:   .word 0                 ; RAM size in words
+prog_end:   .word 0                 ; programs may use PROG_START up to here
+cur_x:      .word 0                 ; cursor column
+cur_y:      .word 0                 ; cursor row
+fg:         .word 0                 ; text colour
+bg:         .word 0                 ; background colour
+dim:        .word 0                 ; half-tone colour
+fs_ok:      .word 0                 ; 1 if the disk has a file system
+shell_sp:   .word 0                 ; sp while a program runs
+sh_argc:    .word 0
+sh_argv:    .space 16               ; the words of the command line
+
+fname:      .space 4                ; a packed file name
+newname:    .space 4
+ent:        .space 4                ; a directory entry: name,
+ent_size:   .word 0                 ;   size in words,
+ent_first:  .word 0                 ;   first sector,
+ent_pad:    .space 3                ;   3 reserved words
+rd_size:    .word 0                 ; the file being read
+rd_first:   .word 0
+rd_left:    .word 0
+rd_sec:     .word 0
+rd_off:     .word 0
+
+asm_pass:   .word 0                 ; 1 or 2
+asm_lc:     .word 0                 ; address of the next word
+asm_end:    .word 0                 ; end of the code after a pass
+asm_lineno: .word 0
+asm_sp:     .word 0
+asm_argc:   .word 0
+asm_argv:   .space 64               ; ARG_MAX operands
+sym_low:    .word 0                 ; the name table: its lowest entry
+sym_n:      .word 0                 ;   and how many entries
+symname:    .space 5
+mnbuf:      .space 9
+divtab:     .space 19
+namebuf:    .space 24
+
+pow10:  .word 100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10, 1, 0
+
+; ---------------------------------------------------------------- text
+s_title:  .tstring "TriDOS 0.2 - a balanced ternary operating system\n"
+s_rule:   .tstring "------------------------------------------\n"
+s_mem:    .tstring "Memory  "
+s_kernel: .tstring " words, kernel at "
+s_screen: .tstring "Screen  "
+s_pixels: .tstring " pixels, "
+s_chars:  .tstring " characters\n"
+s_disk:   .tstring "Disk    "
+s_files:  .tstring " files, "
+s_free:   .tstring " words free\n"
+s_hint:   .tstring "\nType HELP for the commands.\n\n"
+s_prompt: .tstring "T:\> "
+s_colon:  .tstring ": "
+s_comma:  .tstring ", "
+s_words_nl: .tstring " words\n"
+s_quote1: .tstring " '"
+s_line:   .tstring "line "
+s_m_mem:    .tstring "Memory    "
+s_m_kernel: .tstring "Kernel    "
+s_m_prog:   .tstring "Programs  "
+s_m_noprog: .tstring "none (too little memory)\n"
+s_m_disk:   .tstring "Disk      "
+s_m_sectors: .tstring " sectors of 243 words free\n"
+s_saved:  .tstring " words saved to "
+s_copied: .tstring " words copied\n"
+s_asmdone: .tstring " words of code, saved to "
+s_writehint: .tstring "Type the text. A line with just . ends it.\n"
+
+s_badcmd:   .tstring "Bad command or file name"
+s_nofs:     .tstring "No file system on the disk (build it with mkdisk.py)"
+s_notfound: .tstring "File not found"
+s_badname:  .tstring "Bad file name"
+s_exists:   .tstring "File exists already"
+s_dirfull:  .tstring "Directory full (27 files)"
+s_diskfull: .tstring "Disk full"
+s_toobig:   .tstring "Too big for memory"
+s_memfull:  .tstring "Memory full: the text so far is saved"
+s_noprog:   .tstring "Not enough memory for programs"
+s_empty:    .tstring "Nothing to run"
+
+u_type:   .tstring "Usage: TYPE file"
+u_write:  .tstring "Usage: WRITE file"
+u_del:    .tstring "Usage: DEL file"
+u_ren:    .tstring "Usage: REN old new"
+u_copy:   .tstring "Usage: COPY from to"
+u_run:    .tstring "Usage: RUN file [arguments]"
+u_asm:    .tstring "Usage: ASM file.TASM [out.EXE]"
+
+e_unknown: .tstring "unknown instruction"
+e_syntax:  .tstring "syntax error"
+e_label:   .tstring "bad label"
+e_many:    .tstring "too many operands"
+e_nargs:   .tstring "wrong number of operands"
+e_operand: .tstring "bad operand"
+e_name:    .tstring "name longer than 15 characters"
+e_twice:   .tstring "name defined twice"
+e_number:  .tstring "bad number"
+e_big:     .tstring "number too big for a word"
+e_undef:   .tstring "undefined name"
+e_notyet:  .tstring "must be defined before this line"
+e_reg:     .tstring "unknown register"
+e_mem:     .tstring "expected offset(register)"
+e_full:    .tstring "program too big for memory"
+e_imm:     .tstring "number out of range -9841..9841"
+e_far:     .tstring "target too far away"
+e_org:     .tstring ".org below the current address"
+e_space:   .tstring ".space needs 0 or more"
+e_string:  .tstring "expected text in quotes"
+e_quote:   .tstring "missing closing quote"
+e_long:    .tstring "line longer than 255 characters"
+
+s_help:   .tstring "DIR              list the files\nTYPE file        show a text file\nWRITE file       type in a text file\nCOPY from to     copy a file\nREN old new      rename a file\nDEL file         delete a file\nRUN file [args]  run a program (.TASM or .EXE)\nASM file [out]   assemble .TASM into .EXE\nECHO text        print the text\nMEM              memory and disk space\nCLS              clear the screen\nVER              the TriDOS version\nA program also runs by its name: HELLO runs\nHELLO.EXE or HELLO.TASM.\n"
+
+linebuf: .space 256                 ; the command line
+aline:   .space 256                 ; a source line, or a line for WRITE
+
+; mkdisk.py appends "predef:" (name, value pairs and their strings), then
+; "font:" (95 glyphs x 3 words), then "kernel_end:".

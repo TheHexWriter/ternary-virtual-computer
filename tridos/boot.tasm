@@ -1,0 +1,34 @@
+; ===========================================================================
+; TriDOS boot sector: sector 0 of the disk, 243 words.
+;
+; At power-on the machine's ROM copies this sector to address 0 and starts it
+; (if its last word is the boot signature, which mkdisk.py writes).
+; It copies the kernel from the disk to KERNEL_ADDR and jumps to it.
+; mkdisk.py provides KERNEL_ADDR, KERNEL_DISK (where the kernel starts on the
+; disk) and KERNEL_WORDS.
+; ===========================================================================
+
+        li   a0, msg                ; say hello on the machine's console port
+        li   t1, CONSOLE
+say:    ld   t0, 0(a0)
+        beqz t0, load
+        st   t0, 0(t1)
+        addi a0, a0, 1
+        j    say
+
+load:   li   t0, DISK_ADDR
+        li   t1, KERNEL_DISK
+        st   t1, 0(t0)              ; disk position = the kernel's first word
+        li   t2, DISK_DATA
+        li   t3, KERNEL_WORDS
+        li   t4, KERNEL_ADDR        ; t4 = where the next word goes in RAM
+copy:   ld   t5, 0(t2)              ; each read of DISK_DATA moves the position on
+        st   t5, 0(t4)
+        addi t4, t4, 1
+        addi t3, t3, -1
+        bnez t3, copy
+
+        li   t1, KERNEL_ADDR
+        jalr zero, t1, 0            ; start the kernel
+
+msg:    .string "TriDOS boot sector: loading the kernel\n"
