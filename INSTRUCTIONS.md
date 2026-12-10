@@ -249,6 +249,8 @@ through a register.
 | `print rs1` | write the value of `rs1`, as a decimal number followed by a newline, to the console |
 | `wait` | if no key is waiting, idle until one is pressed; otherwise do nothing |
 
+Any other SYS code is a fault (illegal system call N).
+
 `wait` is how a program waits for the keyboard without keeping the host computer
 busy, like `HLT` on an x86. While it idles, the clock keeps running: `CYCLES` goes on
 counting, but no instructions execute. Use it in the polling loop (see
@@ -839,11 +841,12 @@ reason and the address of the instruction (`pc`):
 | `instruction fetch from unmapped address N` | the program counter left RAM, usually after `ret` with a damaged `ra` |
 | `illegal opcode N` | the machine tried to execute data (a missing `halt` before data) |
 | `disk pointer N outside 0..M` | a disk access past the end |
+| `illegal system call N` | he machine executed a word with opcode SYS and a code other than 0 (halt), 1 (print) or 2 (wait). Usually data being executed after a missing halt |
 
 ### Common mistakes
 
 - **Data after code without a `halt`.** The machine runs into the data and
-  faults with `illegal opcode`, or does something strange.
+  faults with illegal opcode or illegal system call.
 - **A function that calls another but does not save `ra`.** The second `call`
   overwrites `ra`, and `ret` then jumps to the wrong place, often looping forever.
 - **`st` operand order.** The value comes first: `st a0, 0(t1)`.
@@ -897,8 +900,7 @@ The same fields are always in the same places, which keeps the decoder simple.
 | `SHRI` | +3 | `0+0` | | `JALR` | +6 | `+-0` |
 
 An all-zero word is `SYS` with immediate 0, which is `halt`. For `SYS`, the
-immediate selects the call: 0 is `halt` and 1 is `print` (printing the register in
-the rs1 field).
+immediate selects the call: 0 is halt, 1 is print (printing the register in the rs1 field) and 2 is wait. Any other code is a fault. (printing the register in the rs1 field).
 
 **ALU functions** (R format, the `funct` field): `add` 0, `sub` +1, `mul` -1,
 `cmp` +2, `tand` -2, `tor` +3, `shl` -3, `shr` +4.

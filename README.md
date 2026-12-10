@@ -554,6 +554,7 @@ them through `wrap`. There are 27 function codes available and 8 are used.
 3. Add its behaviour to `CPU._run_py`, and as a `case` in the `switch` of
    `_trisc_fast.c` (with an `OP_...` entry in its enum), then rebuild.
 4. Add a line to `disasm`.
+5. If it is a new `SYS` code, add it to the allowed list in both engines (and to `SYS_*` in `trisc.py`), otherwise it faults as `illegal system call`.
 
 Running the same programs with and without the compiled module, and comparing
 registers and memory, is a quick check that both engines agree.

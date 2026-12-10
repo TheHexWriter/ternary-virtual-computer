@@ -396,6 +396,10 @@ static PyObject *run(PyObject *Py_UNUSED(mod), PyObject *args) {
             SETR(d->a, shift(R[d->b], -(int64_t)d->imm));
             break;
         default: /* OP_SYS */
+            if ((uint32_t)d->imm > 2) {   /* also catches negative codes */
+                PyErr_Format(PyExc_RuntimeError, "illegal system call %d", (int)d->imm);
+                goto out;
+            }
             cnt[S_SYS]++;
             if (d->imm == 0) {
                 halted = 1;
@@ -535,7 +539,7 @@ static struct PyModuleDef moddef = {PyModuleDef_HEAD_INIT, "_trisc_fast",
 PyMODINIT_FUNC PyInit__trisc_fast(void) {
     PyObject *m = PyModule_Create(&moddef);
     if (!m) return NULL;
-    if (PyModule_AddIntConstant(m, "VERSION", 4) < 0 ||
+    if (PyModule_AddIntConstant(m, "VERSION", 5) < 0 ||
         PyModule_AddIntConstant(m, "DEC_SIZE", (long)sizeof(Dec)) < 0) {
         Py_DECREF(m);
         return NULL;

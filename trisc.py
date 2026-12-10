@@ -458,7 +458,7 @@ def decode_fast(value):
 
 try:
     import _trisc_fast as _fast
-    if getattr(_fast, "VERSION", None) != 4:
+    if getattr(_fast, "VERSION", None) != 5:
         raise ImportError("stale _trisc_fast build, run build.py again")
     _fast.setup(BusFault, perf_counter)
 except ImportError:
@@ -700,6 +700,8 @@ class CPU:
                     if a:
                         R[a] = shift(R[b], -imm)
                 else:
+                    if imm not in (SYS_HALT, SYS_PRINT, SYS_WAIT):
+                        raise RuntimeError(f"illegal system call {imm}")
                     cnt[7] += 1
                     if imm == SYS_HALT:
                         halted = True
