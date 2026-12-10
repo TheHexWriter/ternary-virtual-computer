@@ -406,7 +406,6 @@ listing("li a0, 5\nhalt", Machine().constants())
 | `machine.py` | the **computer around the CPU**: screen, console, keyboard queue, disk, the bus that maps them into the address space, and the `Machine` that ties it together. No GUI code. |
 | `samples.py` | the example programs, as assembly text. |
 | `app.py` | the **window** (tkinter). It displays machine state and forwards clicks and keys. All behaviour lives in `machine.py`. |
-| `ternvm.py` | the **first prototype**: a 9-trit, 19-instruction VM. Kept for history, not used by the others. |
 | `INSTRUCTIONS.md` | the assembly language guide. |
 | `tridos/` | **TriDOS**, the operating system: `boot.tasm` (boot sector), `kernel.tasm` (console, file system, shell, assembler), `font.txt` (the ternary console font), `files/` (the files put on a new disk). |
 | `mkdisk.py` | builds the bootable disk image `tridos.tdsk` and its symbol file `tridos.sym`, keeping the files already on it. |
@@ -564,7 +563,7 @@ registers and memory, is a quick check that both engines agree.
 In `machine.py`:
 
 1. Define a port address above the screen region (alongside `KEY_PORT` and friends).
-2. Handle the address in `Bus.read` and/or `Bus.write`.
+2. Handle the address in `Bus.read_io` and/or `Bus.write_io`.
 3. Add the name to `Machine.constants()` so programs can use it.
 
 ### Add a sample program

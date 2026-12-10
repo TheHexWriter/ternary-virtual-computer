@@ -1,8 +1,8 @@
 __pycache__
 *.so
-*.tdsk
-*.sym
-.venv
 *.pyd
 *.tdsk
-*.tdsk.*
+*.sym
+build/
+*.egg-info/
+.pytest_cache/

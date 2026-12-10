@@ -1,0 +1,39 @@
+# Contributing
+
+TRISC has two CPU engines and two assemblers, and they must agree.
+
+## Changing the CPU
+
+Any change to instruction behaviour goes in **both** engines:
+
+1. `CPU._run_py` in `trisc.py`
+2. the `switch` in `_trisc_fast.c`
+
+Then bump the engine version in **both** places, so a stale build is refused:
+
+- `trisc.py`: `getattr(_fast, "VERSION", None) != 4`
+- `_trisc_fast.c`: `PyModule_AddIntConstant(m, "VERSION", 4)`
+
+Rebuild with `python3 build.py`. Check that the engines agree by running the
+same programs with and without the compiled module and comparing registers,
+pc, cycles and RAM.
+
+## Changing the assembly language
+
+Update all of these:
+
+- `trisc.py`: tables, `assemble`, `disasm`
+- `INSTRUCTIONS.md` and the README summary
+- the assembler in `tridos/kernel.tasm` (`itab` and the handlers), which must
+  produce the same words as `trisc.py`
+
+## Changing TriDOS
+
+Edit `tridos/`, run `python3 mkdisk.py`, then press Reset in the app. The
+kernel must end below address 6561 and the system call table must stay at
+243 to 257.
+
+## Devices
+
+Add the port in `machine.py` (`Bus.read_io` / `write_io`) and its name in
+`device_constants()`.
