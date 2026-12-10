@@ -1,0 +1,34 @@
+name: tests
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -r requirements-dev.txt
+      - name: Build the C engine
+        run: python build.py
+      - name: Run the tests (the C engine is required here, a skip is a failure)
+        env:
+          TRISC_REQUIRE_C: "1"
+          TRISC_FUZZ_N: "500"
+        run: python -m pytest
+
+  python-engine-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Tests that need no C engine
+        run: python -m pytest

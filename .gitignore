@@ -2,3 +2,6 @@ __pycache__
 *.so
 *.tdsk
 *.sym
+.venv
+disk.tdsk
+*.pyd
