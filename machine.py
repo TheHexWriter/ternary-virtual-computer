@@ -30,6 +30,7 @@ import os
 from array import array
 from collections import deque
 from itertools import compress
+import shutil
 
 from trisc import LIM, W, REGS, BusFault, CPU, RamBus, _fast, assemble, wrap
 
@@ -175,6 +176,27 @@ class Console:
         return out
 
 
+def _copy_atomic(src, dst):
+    """Copy src over dst so that dst is either the old or the new file, never half of one."""
+    tmp = dst + ".tmp"
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _fsync_dir(path):
+    """Make the rename itself durable (POSIX only; harmless to skip elsewhere)."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 class Storage:
     """A word-addressed disk. Persists to a JSON file on the host."""
     def __init__(self, capacity_words):
@@ -211,16 +233,45 @@ class Storage:
         self.dirty = True
 
     def save(self, path):
-        with open(path, "w") as f:
-            json.dump({"capacity": self.capacity,
-                       "data": {str(k): v for k, v in self.data.items()}}, f)
+        """Write the disk so that `path` is always a complete file: write a temp
+        file, fsync it, keep the previous version as path + '.bak', then rename."""
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump({"capacity": self.capacity,
+                           "data": {str(k): v for k, v in self.data.items()}}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.exists(path):
+                _copy_atomic(path, path + ".bak")
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        _fsync_dir(path)
         self.dirty = False
 
-    def load(self, path):
+    @staticmethod
+    def _read(path):
         with open(path) as f:
             blob = json.load(f)
-        self.data = {int(k): v for k, v in blob["data"].items()
-                     if int(k) < self.capacity}
+        return {int(k): v for k, v in blob["data"].items()}
+
+    def load(self, path):
+        """Read the disk. If the file is corrupt (not merely missing) and a .bak
+        exists, use that and put it back in place."""
+        try:
+            words = self._read(path)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            bak = path + ".bak"
+            if not os.path.exists(bak):
+                raise
+            words = self._read(bak)
+            _copy_atomic(bak, path)
+        self.data = {k: v for k, v in words.items() if k < self.capacity}
         self.dirty = False
 
 
