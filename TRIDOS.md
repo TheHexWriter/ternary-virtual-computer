@@ -148,6 +148,8 @@ these differences:
 | `KEY`, `CONSOLE`, `DISK_ADDR`, `DISK_DATA`, `CYCLES`, `VIDEO_W`, `VIDEO_H`, `MEM_SIZE` | the device ports |
 | `RAM_WORDS` | the RAM size |
 | `BLACK`, `WHITE`, `GRAY`, `RED`, `GREEN`, `BLUE`, `YELLOW`, `CYAN`, `MAGENTA`, `G_STEP`, `B_STEP` | colours |
+| `RANDOM` |  |
+| `TIME` |  |
 
 `RUN` assembles every time it runs a `.TASM` file, which takes about a
 millisecond for a 100-line program. `ASM` makes an `.EXE` once, which then loads

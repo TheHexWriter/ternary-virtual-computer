@@ -13,6 +13,8 @@ Memory map (word addressed, one word = 18 trits)
     1000005 VIDEO_W           read : screen width in pixels   (for code that must not
     1000006 VIDEO_H           read : screen height in pixels   be re-assembled, e.g. an OS
     1000007 MEM_SIZE          read : RAM size in words          loaded from disk)
+    1000008 RANDOM            read : next pseudo-random word; write: set the seed
+    1000009 TIME              read : whole seconds since the last reset
 
 Booting (Machine.boot): the "ROM" copies disk sector 0 (words 0..242) into RAM at
 address 0 and starts it there, if the sector's last word is BOOT_MAGIC.
@@ -31,6 +33,12 @@ from array import array
 from collections import deque
 from itertools import compress
 import shutil
+from time import monotonic
+from trisc import LIM, MOD, W, REGS, BusFault, CPU, RamBus, _fast, assemble, wrap
+
+(KEY_PORT, CONSOLE_PORT, DISK_ADDR_PORT, DISK_DATA_PORT, CYCLES_PORT,
+ VIDEO_W_PORT, VIDEO_H_PORT, MEM_SIZE_PORT,
+ RANDOM_PORT, TIME_PORT) = range(1_000_000, 1_000_010)
 
 from trisc import LIM, W, REGS, BusFault, CPU, RamBus, _fast, assemble, wrap
 
@@ -105,7 +113,8 @@ def device_constants():
     reads the screen and RAM size from VIDEO_W / VIDEO_H / MEM_SIZE when it starts."""
     c = {"SCREEN": SCREEN_BASE, "KEY": KEY_PORT, "CONSOLE": CONSOLE_PORT,
          "DISK_ADDR": DISK_ADDR_PORT, "DISK_DATA": DISK_DATA_PORT, "CYCLES": CYCLES_PORT,
-         "VIDEO_W": VIDEO_W_PORT, "VIDEO_H": VIDEO_H_PORT, "MEM_SIZE": MEM_SIZE_PORT}
+         "VIDEO_W": VIDEO_W_PORT, "VIDEO_H": VIDEO_H_PORT, "MEM_SIZE": MEM_SIZE_PORT,
+         "RANDOM": RANDOM_PORT, "TIME": TIME_PORT}
     c.update(COLOR_CONSTS)
     return c
 
@@ -275,6 +284,31 @@ class Storage:
         self.dirty = False
 
 
+_M64 = (1 << 64) - 1
+
+class Random:
+    """The RANDOM port: xorshift64. Writing a word to the port seeds it, so a
+    run can be repeated exactly. Reset reseeds with DEFAULT_SEED."""
+    DEFAULT_SEED = 0
+
+    def __init__(self):
+        self.seed(self.DEFAULT_SEED)
+
+    def seed(self, value):
+        z = (value + 0x9E3779B97F4A7C15) & _M64          # splitmix64 scramble,
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _M64  # so nearby seeds
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _M64  # give unrelated streams
+        z ^= z >> 31
+        self.state = z or 0x9E3779B97F4A7C15             # xorshift must not be 0
+
+    def next(self):
+        x = self.state
+        x ^= (x << 13) & _M64
+        x ^= x >> 7
+        x ^= (x << 17) & _M64
+        self.state = x
+        return x % MOD - LIM                             # uniform over -LIM..+LIM
+
 # ---------------------------------------------------------------- bus
 
 class Bus(RamBus):
@@ -283,11 +317,13 @@ class Bus(RamBus):
     screen_base = SCREEN_BASE
     key_port, cycles_port = KEY_PORT, CYCLES_PORT
 
-    def __init__(self, ram_words, screen, disk, console, keys, cycles_fn):
+    def __init__(self, ram_words, screen, disk, console, keys, cycles_fn, clock_fn=None):
         super().__init__(ram_words)
         self.disk, self.console = disk, console
         self.attach_screen(screen)
         self.keys, self.cycles_fn = keys, cycles_fn
+        self.clock_fn = clock_fn or (lambda: 0)
+        self.rng = Random()
         self.mmio_ops = 0
 
     def attach_screen(self, screen):
@@ -315,6 +351,12 @@ class Bus(RamBus):
         if addr == MEM_SIZE_PORT:
             self.mmio_ops += 1
             return self.ram_words
+        if addr == RANDOM_PORT:
+            self.mmio_ops += 1
+            return self.rng.next()
+        if addr == TIME_PORT:
+            self.mmio_ops += 1
+            return wrap(self.clock_fn())
         raise BusFault(f"read from unmapped address {addr}")
 
     def write_io(self, addr, value):
@@ -327,6 +369,9 @@ class Bus(RamBus):
         elif addr == DISK_ADDR_PORT:
             self.mmio_ops += 1
             self.disk.addr = value
+        elif addr == RANDOM_PORT:
+            self.mmio_ops += 1
+            self.rng.seed(value)
         else:
             raise BusFault(f"write to unmapped or read-only address {addr}")
 
@@ -342,8 +387,10 @@ class Machine:
         self.ram_words, self.disk_path = ram_words, disk_path
         self.screen, self.console = Screen(*resolution), Console()
         self.disk, self.keys = Storage(disk_words), deque(maxlen=64)
+        self._t0 = monotonic()
         self.bus = Bus(ram_words, self.screen, self.disk, self.console, self.keys,
-                       lambda: self.cpu.cycles)
+                       lambda: self.cpu.cycles,
+                       lambda: int(monotonic() - self._t0))
         self.cpu = CPU(self.bus, on_print=lambda n: self.console.write_text(f"{n}\n"))
         self.program, self.fault, self.source = [], None, None
         self.booted = False            # True: Reset boots from the disk again
@@ -487,6 +534,8 @@ class Machine:
                 self.fault = str(e)
         self.bus.clear_ram(self.program)
         self.bus.mmio_ops = 0
+        self._t0 = monotonic()
+        self.bus.rng.seed(Random.DEFAULT_SEED)
         self.screen.clear()
         self.screen.writes = 0
         self.keys.clear()

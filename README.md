@@ -251,6 +251,8 @@ machine with a **fault**.
 | `1000004` (`CYCLES`) | cycles so far (instructions executed, plus idle cycles in `wait`) | read |
 | `1000005` (`VIDEO_W`), `1000006` (`VIDEO_H`) | screen width / height in pixels | read |
 | `1000007` (`MEM_SIZE`) | RAM size in words | read |
+| `1000008` (`RANDOM`) | read next random word, write sets the seed. | read |
+| `1000009` (`TIME`) | read whole seconds since the last reset. | read |
 
 RAM can be at most 100,000 words, and the screen at most 900,000 pixels, so neither
 can overlap the next region.
@@ -298,6 +300,13 @@ from disk, like TriDOS, asks the machine at run time instead.
 PC's BIOS: if the last word of disk sector 0 (words 0 to 242) is the boot signature
 (all 18 trits `+`), the sector is copied to address 0 and started there. What happens
 next is up to that code; see [TRIDOS.md](TRIDOS.md).
+
+**Random.** is a xorshift generator, that Reset reseeds it with 0 so runs repeat, and that writing a word seeds it.
+
+`shri a0, a0, 17`, which gives a uniform random trit `(-1, 0 or +1)`.
+
+**Time.** is wall-clock seconds, that it also runs while paused, and that it is not reproducible.
+
 
 ### 4.5 Resolution and pixel size
 
@@ -586,7 +595,7 @@ named constants. This is a worthwhile refactor if you want to experiment with ot
 - **No hardware division or modulo.** Use `shri` for powers of 3, or a software
   routine (an example is in INSTRUCTIONS.md).
 - **No interrupts or timers.** Programs poll the keyboard (with `wait` to idle in
-  between). `CYCLES` can be used for timing. So TriDOS is single-tasking, like MS-DOS.
+  between). `CYCLES` adn `TIME` can be used for timing. So TriDOS is single-tasking, like MS-DOS.
 - **No memory protection.** A program can overwrite anything, the OS included.
 - **Word addressing only.** Trytes cannot be addressed one by one, and there is no floating point.
 - **No stack protection.** The stack grows down from the top of RAM and nothing stops it

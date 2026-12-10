@@ -44,6 +44,8 @@ MEMORY MAP (word addresses)
   CYCLES   r      instructions executed
   VIDEO_W VIDEO_H r  screen size in pixels
   MEM_SIZE r      RAM size in words
+  RANDOM   r/w    next random word / set seed
+  TIME     r      seconds since reset
 
 COLOUR  word = R + 243G + 59049B
   each channel -121..+121 (243 levels)

@@ -364,6 +364,8 @@ Provided by the machine, available in every program:
 | `RAM_WORDS` | 19683 by default | size of RAM |
 | `VIDEO_W`, `VIDEO_H` | 1000005, 1000006 | ports: read the screen width / height in pixels |
 | `MEM_SIZE` | 1000007 | port: read the RAM size in words |
+| `RANDOM` | 1000008 | read: next random word; write: seed |
+| `TIME` | 1000009 | read: seconds since reset |
 | `BLACK` `WHITE` `GRAY` | -7174453, 7174453, 0 | colours |
 | `RED` `GREEN` `BLUE` | -7174211, -7115647, 7115405 | colours |
 | `YELLOW` `CYAN` `MAGENTA` | -7115405, 7174211, 7115647 | colours |
@@ -806,6 +808,19 @@ executed, plus the cycles spent idling in `wait`. It lets a program time itself:
 
 > Output: 11
 
+
+### Random numbers and the clock
+
+```asm
+        li   t0, RANDOM
+        li   t1, TIME
+        ld   t2, 0(t1)          ; seed from the clock
+        st   t2, 0(t0)
+        ld   a0, 0(t0)          ; a random word
+        shri a1, a0, 17         ; a random trit: -1, 0 or +1, each 1/3
+        print a1
+        halt
+```
 ---
 
 ## 10. Errors and pitfalls
@@ -980,4 +995,7 @@ MEMORY OP   off may be a label: ld t0, var(zero) for variables below 9842
 
 COLOURS     BLACK WHITE GRAY RED GREEN BLUE YELLOW CYAN MAGENTA   G_STEP B_STEP
 SCREEN      SCREEN SCREEN_W SCREEN_H SCREEN_SIZE SCREEN_CX SCREEN_CY
+
+RANDOM      ld st
+TIME        ld
 ```
