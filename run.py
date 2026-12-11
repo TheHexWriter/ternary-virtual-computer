@@ -9,6 +9,8 @@
 
 Console text (the CONSOLE port and `print`) goes to stdout as the program runs.
 Everything else (errors, --stats) goes to stderr, so stdout can be piped or compared.
+If stdout is closed early (for example piped into `head`), the rest of the console
+text is dropped and the program still runs to its end, so the exit code is its own.
 
 Exit code
     0  the program halted
@@ -22,6 +24,7 @@ Cycles count like the CYCLES port: one per instruction, plus cycles spent idling
 disk file is never written unless --save-disk is given.
 """
 import argparse
+import io
 import os
 import re
 import sys
@@ -86,10 +89,15 @@ def drive(m, max_cycles, keys=(), out=None):
     start = m.cpu.cycles
 
     def flush():
+        nonlocal out
         text = m.console.take()
-        if text:
-            out.write(text)
-            out.flush()
+        if text and out is not None:
+            try:
+                out.write(text)
+                out.flush()
+            except BrokenPipeError:
+                _discard(out)
+                out = None
 
     while True:
         while pending and len(m.keys) < KEY_QUEUE:
@@ -106,6 +114,19 @@ def drive(m, max_cycles, keys=(), out=None):
         if m.cpu.cycles - start >= max_cycles:
             return EXIT_TIMEOUT, (f"stopped after {m.cpu.cycles - start:,} cycles without "
                                   f"halting (see --max-cycles)")
+
+
+def _discard(stream):
+    """The reader of `stream` has gone: point its file descriptor at the null device,
+    so Python's final flush at exit does not fail on the closed pipe as well."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
+        pass
 
 
 def write_ppm(machine, path):

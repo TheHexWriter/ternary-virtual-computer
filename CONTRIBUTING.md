@@ -10,10 +10,11 @@ Any change to instruction behaviour goes in **both** engines:
 2. the `switch` in `_trisc_fast.c`
 3. new `SYS` codes need the allowlist updated in both engines and a line in `tests/test_sys_fault.py`.
 
-Then bump the engine version in **both** places, so a stale build is refused:
+Then raise the engine version by one in **both** places, so a stale build is
+refused:
 
-- `trisc.py`: `getattr(_fast, "VERSION", None) != 5`
-- `_trisc_fast.c`: `PyModule_AddIntConstant(m, "VERSION", 5)`
+- `trisc.py`: `getattr(_fast, "VERSION", None) != N`
+- `_trisc_fast.c`: `PyModule_AddIntConstant(m, "VERSION", N)`
 
 Rebuild with `python3 build.py`. Check that the engines agree by running the
 same programs with and without the compiled module and comparing registers,

@@ -9,7 +9,7 @@ itself**, with an assembler written in TRISC assembly, and runs the result.
 ```text
 TriDOS 0.2 - a balanced ternary operating system
 ------------------------------------------
-Memory  19683 words, kernel at 243-5469
+Memory  19683 words, kernel at 243-5478
 Screen  320x240 pixels, 53x24 characters
 Disk    5 files, 46656 words free
 
@@ -68,7 +68,8 @@ rebuilds the kernel but keeps the files on the disk (`--fresh` starts over).
 
 **Headless.** `python3 run.py --boot --keys "DIR\n" --screenshot out.ppm`. TriDOS
 draws text on the pixel screen rather than the console, so output from a boot run
-comes from `--screenshot`.
+comes from `--screenshot`. A boot run normally ends with exit code 4: once the keys
+are used up, TriDOS sits at the prompt waiting for the next one.
 
 ---
 
@@ -149,11 +150,9 @@ these differences:
 | `SYS_PUTC` ... `SYS_PUTT` | the system call addresses (section 4) |
 | `PROG_START`, `PROG_END` | 6561, and the end of the free memory |
 | `SCREEN`, `SCREEN_W`, `SCREEN_H`, `SCREEN_SIZE`, `SCREEN_CX`, `SCREEN_CY` | the screen (as in the app) |
-| `KEY`, `CONSOLE`, `DISK_ADDR`, `DISK_DATA`, `CYCLES`, `VIDEO_W`, `VIDEO_H`, `MEM_SIZE` | the device ports |
+| `KEY`, `CONSOLE`, `DISK_ADDR`, `DISK_DATA`, `CYCLES`, `VIDEO_W`, `VIDEO_H`, `MEM_SIZE`, `RANDOM`, `TIME` | the device ports |
 | `RAM_WORDS` | the RAM size |
 | `BLACK`, `WHITE`, `GRAY`, `RED`, `GREEN`, `BLUE`, `YELLOW`, `CYAN`, `MAGENTA`, `G_STEP`, `B_STEP` | colours |
-| `RANDOM` |  |
-| `TIME` |  |
 
 `RUN` assembles every time it runs a `.TASM` file, which takes about a
 millisecond for a 100-line program. `ASM` makes an `.EXE` once, which then loads
@@ -325,7 +324,7 @@ Memory at the default 19,683 words of RAM (486 KiT):
 |---|---|
 | 0 to 242 | the boot sector. Not needed after booting. |
 | 243 to 257 | the system call table (fixed) |
-| 258 to about 5469 | kernel code, variables, text, buffers, predefined names, font |
+| 258 to about 5478 | kernel code, variables, text, buffers, predefined names, font |
 | up to 6560 | free (room for the kernel to grow; 6560 holds an `.EXE` file's first word) |
 | 6561 to 18953 | programs and their data (12,393 words); while assembling, also the name table, from the top down |
 | 18954 to 19682 | the stack (729 words) |
@@ -391,8 +390,8 @@ remainder is the pixel (-1, 0 or +1).
 3. In the app press **Reset** (or pick **Boot from disk** again). Booting notices
    that the disk file was rebuilt and reads it again.
 
-The kernel must end below 6561 (`mkdisk.py` checks this; at 5,227 words there is
-room for about 1,090 more), and the system call table must stay at 243 to 257.
+The kernel must end below 6561 (`mkdisk.py` checks this; at 5,236 words there is
+room for about 1,080 more), and the system call table must stay at 243 to 257.
 
 The app's **Debug** tab knows TriDOS's labels (from `tridos.sym`):
 

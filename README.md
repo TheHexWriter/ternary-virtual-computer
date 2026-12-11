@@ -37,15 +37,17 @@ runs the CPU about 100 times faster: hundreds of millions of instructions per se
 
 ## 1. Quick start
 
-**Requirements:** Python 3.8 or newer (developed on 3.12) with `tkinter`.
+**Requirements:** Python 3.9 or newer (developed and tested on 3.9 and 3.12) with `tkinter`.
 Windows and macOS installers include it. On Linux you may need a package, see
 [Troubleshooting](#10-troubleshooting).
 
 Put these files in one folder:
 
 ```text
-trisc.py   machine.py   samples.py   app.py   _trisc_fast.c   build.py
+trisc.py   machine.py   samples.py   app.py   run.py   _trisc_fast.c   build.py
 ```
+
+For TriDOS, also `mkdisk.py`, `tridosfs.py` and the `tridos/` folder.
 
 then, once, build the fast CPU engine (needs a C compiler: gcc or clang on
 Linux/macOS, Visual Studio Build Tools plus `pip install setuptools` on Windows):
@@ -261,8 +263,8 @@ machine with a **fault**.
 | `1000004` (`CYCLES`) | cycles so far (instructions executed, plus idle cycles in `wait`) | read |
 | `1000005` (`VIDEO_W`), `1000006` (`VIDEO_H`) | screen width / height in pixels | read |
 | `1000007` (`MEM_SIZE`) | RAM size in words | read |
-| `1000008` (`RANDOM`) | read next random word, write sets the seed. | read |
-| `1000009` (`TIME`) | read whole seconds since the last reset. | read |
+| `1000008` (`RANDOM`) | next pseudo-random word; writing a word sets the seed | read/write |
+| `1000009` (`TIME`) | whole seconds since the last reset | read |
 
 RAM can be at most 100,000 words, and the screen at most 900,000 pixels, so neither
 can overlap the next region.
@@ -311,12 +313,15 @@ PC's BIOS: if the last word of disk sector 0 (words 0 to 242) is the boot signat
 (all 18 trits `+`), the sector is copied to address 0 and started there. What happens
 next is up to that code; see [TRIDOS.md](TRIDOS.md).
 
-**Random.** is a xorshift generator, that Reset reseeds it with 0 so runs repeat, and that writing a word seeds it.
+**Random numbers.** Loading `RANDOM` returns the next word of a xorshift generator,
+uniform over the whole word range. Storing a word to `RANDOM` seeds it, and Reset
+reseeds it with 0, so a run repeats exactly unless the program seeds it from
+something that changes. `shri a0, a0, 17` turns a random word into a uniform
+random trit (-1, 0 or +1).
 
-`shri a0, a0, 17`, which gives a uniform random trit `(-1, 0 or +1)`.
-
-**Time.** is wall-clock seconds, that it also runs while paused, and that it is not reproducible.
-
+**Time.** Loading `TIME` returns whole seconds of wall-clock time since the last
+reset. It keeps counting while the machine is paused, so unlike `CYCLES` it is not
+reproducible from run to run.
 
 ### 4.5 Resolution and pixel size
 
@@ -426,15 +431,18 @@ For plain scripting, `run.py` saves writing the `Machine` boilerplate.
 | `build.py` | compiles `_trisc_fast.c` into a Python module next to it. |
 | `machine.py` | the **computer around the CPU**: screen, console, keyboard queue, disk, the bus that maps them into the address space, and the `Machine` that ties it together. No GUI code. |
 | `samples.py` | the example programs, as assembly text. |
+| `run.py` | the **headless runner**: assembles a program (or boots TriDOS), runs it, prints the console and exits with a code for halt, fault or timeout. |
 | `app.py` | the **window** (tkinter). It displays machine state and forwards clicks and keys. All behaviour lives in `machine.py`. |
 | `INSTRUCTIONS.md` | the assembly language guide. |
 | `tridos/` | **TriDOS**, the operating system: `boot.tasm` (boot sector), `kernel.tasm` (console, file system, shell, assembler), `font.txt` (the ternary console font), `files/` (the files put on a new disk). |
 | `mkdisk.py` | builds the bootable disk image `tridos.tdsk` and its symbol file `tridos.sym`, keeping the files already on it. |
 | `tridosfs.py` | the TriDOS file system from the host: list, copy in and out, delete. |
 | `TRIDOS.md` | TriDOS: commands, file system, programs, system calls, how it boots. |
-| `disk.tdsk` | created at run time: the contents of the virtual disk. |
+| `tests/` | the pytest suite: trit arithmetic, assembler errors, a fuzz test that both engines agree, the samples, TriDOS, disk saves and `run.py`. |
+| `CONTRIBUTING.md` | what to change where, so both engines and both assemblers stay in step. |
+| `LICENSE` | the MIT licence. |
+| `disk.tdsk` | created at run time: the contents of the virtual disk. `disk.tdsk.bak` is the previous version, kept by each save. |
 | `_trisc_fast.*.so` / `.pyd` | created by `build.py`: the compiled engine for this Python version. |
-| `run.py` | headless runner: assemble, run, print the console, exit code |
 
 ```text
         app.py  (window, clock, drawing)
@@ -608,7 +616,7 @@ named constants. This is a worthwhile refactor if you want to experiment with ot
 - **No hardware division or modulo.** Use `shri` for powers of 3, or a software
   routine (an example is in INSTRUCTIONS.md).
 - **No interrupts or timers.** Programs poll the keyboard (with `wait` to idle in
-  between). `CYCLES` adn `TIME` can be used for timing. So TriDOS is single-tasking, like MS-DOS.
+  between). `CYCLES` and `TIME` can be used for timing. So TriDOS is single-tasking, like MS-DOS.
 - **No memory protection.** A program can overwrite anything, the OS included.
 - **Word addressing only.** Trytes cannot be addressed one by one, and there is no floating point.
 - **No stack protection.** The stack grows down from the top of RAM and nothing stops it
@@ -620,7 +628,9 @@ named constants. This is a worthwhile refactor if you want to experiment with ot
   engine, 3 to 4 million. Device accesses other than `KEY`/`CYCLES` polling go through
   Python and cost more. A full redraw of a large screen is also costly.
 - **The disk is saved as a text file**, half a second after a program changes it.
-  Killing the app within that half second loses the last change.
+  Killing the app within that half second loses the last change, but never
+  corrupts the file: saves are atomic, and the previous version is kept as
+  `disk.tdsk.bak`.
 - **The window layer has the least automated testing.** The assembler, CPU and
   devices are checked headless. The Tk calls themselves were not exercised by
   automated tests, so a Tk-specific problem on your platform is possible.
@@ -654,8 +664,10 @@ named constants. This is a worthwhile refactor if you want to experiment with ot
 {"capacity": 59049, "data": {"0": 7, "1": -3}}
 ```
 
-On start the app loads it if it exists. A file that cannot be read is ignored and
-the disk starts empty.
+Each save writes a temporary file, then renames it over `disk.tdsk`, keeping the
+previous version as `disk.tdsk.bak`. On start the app loads the disk file if it
+exists. If the file is corrupt, the `.bak` copy is loaded and put back in place.
+If neither can be read, the disk starts empty.
 
 **Self-test.** A quick check that the trit arithmetic agrees with ordinary integers:
 

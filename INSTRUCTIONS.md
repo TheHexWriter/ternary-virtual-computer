@@ -361,7 +361,7 @@ Provided by the machine, available in every program:
 | `CONSOLE` | 1000001 | console port (write) |
 | `DISK_ADDR` | 1000002 | disk pointer (read/write) |
 | `DISK_DATA` | 1000003 | disk data (read/write) |
-| `CYCLES` | 1000004 | instruction counter (read) |
+| `CYCLES` | 1000004 | cycle counter (read): instructions executed plus idle cycles in `wait` |
 | `RAM_WORDS` | 19683 by default | size of RAM |
 | `VIDEO_W`, `VIDEO_H` | 1000005, 1000006 | ports: read the screen width / height in pixels |
 | `MEM_SIZE` | 1000007 | port: read the RAM size in words |
@@ -810,18 +810,35 @@ executed, plus the cycles spent idling in `wait`. It lets a program time itself:
 > Output: 11
 
 
-### Random numbers and the clock
+### 9.6 Random numbers and the clock
+
+Loading from `RANDOM` gives the next word of a pseudo-random sequence, spread
+evenly over the whole word range. Storing a word to `RANDOM` seeds it. Reset
+seeds it with 0, so a program that never seeds it gets the same numbers on every
+run, which is handy for testing.
+
+Loading from `TIME` gives whole seconds of real time since the last reset. It keeps
+counting while the machine is paused. A program that reads it right after starting
+gets 0, so it is no use as a seed at that point. To get different numbers on every
+run, seed from something the user does, such as how long they take to press a key:
 
 ```asm
+        li   t0, KEY
+wk:     wait
+        ld   t1, 0(t0)
+        beqz t1, wk             ; wait for a key
+        li   t0, CYCLES
+        ld   t2, 0(t0)          ; the cycles spent waiting are the seed
         li   t0, RANDOM
-        li   t1, TIME
-        ld   t2, 0(t1)          ; seed from the clock
         st   t2, 0(t0)
         ld   a0, 0(t0)          ; a random word
         shri a1, a0, 17         ; a random trit: -1, 0 or +1, each 1/3
         print a1
         halt
 ```
+
+> Output: -1, 0 or 1, depending on when the key was pressed
+
 ---
 
 ## 10. Errors and pitfalls
@@ -853,11 +870,11 @@ reason and the address of the instruction (`pc`):
 | Message | Cause |
 |---|---|
 | `read from unmapped address N` | a `ld` from an address that is not RAM, screen or a readable port. Typical cause: a wild or negative pointer |
-| `write to unmapped or read-only address N` | a `st` to nowhere, or to `KEY`/`CYCLES` which cannot be written |
+| `write to unmapped or read-only address N` | a `st` to nowhere, or to a read-only port (`KEY`, `CYCLES`, `VIDEO_W`, `VIDEO_H`, `MEM_SIZE`, `TIME`) |
 | `instruction fetch from unmapped address N` | the program counter left RAM, usually after `ret` with a damaged `ra` |
 | `illegal opcode N` | the machine tried to execute data (a missing `halt` before data) |
 | `disk pointer N outside 0..M` | a disk access past the end |
-| `illegal system call N` | he machine executed a word with opcode SYS and a code other than 0 (halt), 1 (print) or 2 (wait). Usually data being executed after a missing halt |
+| `illegal system call N` | the machine executed a word with opcode SYS and a code other than 0 (halt), 1 (print) or 2 (wait). Usually data being executed after a missing halt |
 
 ### Common mistakes
 
@@ -916,7 +933,7 @@ The same fields are always in the same places, which keeps the decoder simple.
 | `SHRI` | +3 | `0+0` | | `JALR` | +6 | `+-0` |
 
 An all-zero word is `SYS` with immediate 0, which is `halt`. For `SYS`, the
-immediate selects the call: 0 is halt, 1 is print (printing the register in the rs1 field) and 2 is wait. Any other code is a fault. (printing the register in the rs1 field).
+immediate selects the call: 0 is halt, 1 is print (printing the register in the rs1 field) and 2 is wait. Any other code is a fault.
 
 **ALU functions** (R format, the `funct` field): `add` 0, `sub` +1, `mul` -1,
 `cmp` +2, `tand` -2, `tor` +3, `shl` -3, `shr` +4.
@@ -992,11 +1009,9 @@ COMMENTS    ; ...   or   # ...
 DEVICES     SCREEN + y*SCREEN_W + x    pixel = R + 243G + 59049B, each -121..+121
             KEY (ld)   CONSOLE (st)   DISK_ADDR (ld/st)   DISK_DATA (ld/st)   CYCLES (ld)
             VIDEO_W VIDEO_H MEM_SIZE (ld): screen size and RAM size, read at run time
+            RANDOM (ld: next random word, st: seed)   TIME (ld: seconds since reset)
 MEMORY OP   off may be a label: ld t0, var(zero) for variables below 9842
 
 COLOURS     BLACK WHITE GRAY RED GREEN BLUE YELLOW CYAN MAGENTA   G_STEP B_STEP
 SCREEN      SCREEN SCREEN_W SCREEN_H SCREEN_SIZE SCREEN_CX SCREEN_CY
-
-RANDOM      ld st
-TIME        ld
 ```

@@ -244,6 +244,43 @@ def test_script_runs_as_a_command(tmp_path):
     assert r.returncode == 3
 
 
+PRINT_MANY = """
+        li   s0, 5000
+loop:   print s0
+        addi s0, s0, -1
+        bnez s0, loop
+        halt
+"""
+
+
+class ClosedPipe(io.StringIO):
+    """stdout whose reader went away after the first write."""
+    def write(self, text):
+        if self.tell():
+            raise BrokenPipeError(32, "Broken pipe")
+        return super().write(text)
+
+
+def test_closed_stdout_drops_output_and_keeps_the_exit_code(tmp_path):
+    m = Machine(disk_path=str(tmp_path / "d.tdsk"))
+    m.load(PRINT_MANY)
+    out = ClosedPipe()
+    out.write("x")
+    code, message = run.drive(m, 10**7, out=out)
+    assert (code, message) == (0, None) and m.cpu.halted
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell pipe")
+def test_script_piped_into_head(tmp_path):
+    path = tmp_path / "p.tasm"
+    path.write_text(PRINT_MANY.replace("5000", "200000"))    # more than a pipe buffer
+    cmd = (f'"{sys.executable}" "{os.path.join(ROOT, "run.py")}" "{path}" | head -n 2; '
+           'echo "status=${PIPESTATUS[0]}"')
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, cwd=tmp_path)
+    assert r.stdout == "200000\n199999\nstatus=0\n"
+    assert r.stderr == ""
+
+
 # ---------------------------------------------------------------- TriDOS
 
 @pytest.fixture(scope="module")
