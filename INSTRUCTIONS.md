@@ -53,6 +53,7 @@ on the real machine, and the output shown is what it printed.
 | In the window | click **Editor...**, type or paste, click **Assemble & Run** |
 | From a file | save as `something.tasm` (any extension works), click **Open...** |
 | From Python | `Machine().load(source)` then `run_cycles(...)`, see the README |
+| From a terminal | `python3 run.py something.tasm` |
 
 ---
 

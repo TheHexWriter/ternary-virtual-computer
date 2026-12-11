@@ -66,6 +66,10 @@ instruction idles the CPU, so a waiting TriDOS costs almost no host CPU time.
 to `tridos.tdsk`, so files survive closing the app. Running `mkdisk.py` again
 rebuilds the kernel but keeps the files on the disk (`--fresh` starts over).
 
+**Headless.** `python3 run.py --boot --keys "DIR\n" --screenshot out.ppm`. TriDOS
+draws text on the pixel screen rather than the console, so output from a boot run
+comes from `--screenshot`.
+
 ---
 
 ## 2. Commands

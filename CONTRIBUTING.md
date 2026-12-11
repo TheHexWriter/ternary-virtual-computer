@@ -38,3 +38,11 @@ kernel must end below address 6561 and the system call table must stay at
 
 Add the port in `machine.py` (`Bus.read_io` / `write_io`) and its name in
 `device_constants()`.
+
+## Tests
+
+1. `pip install -r requirements-dev.txt`
+2. `python3 build.py`
+3. `python -m pytest`
+
+`run.py` and `tests/test_run.py` must be kept in step with any new device or exit behaviour.

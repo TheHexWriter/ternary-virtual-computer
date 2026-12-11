@@ -92,6 +92,16 @@ python3 app.py --ram 6561 --hz 2000         # small, slow machine
 python3 app.py --boot                       # boot TriDOS (build it first: python3 mkdisk.py)
 ```
 
+### Headless options
+
+```text
+python3 run.py prog.tasm [--max-cycles N] [--keys "text\n"] [--seed N]
+                         [--res WxH] [--ram N] [--screenshot out.ppm] [--stats]
+                         [--disk-file F [--save-disk]] [--engine python]
+python3 run.py - < prog.tasm            # source from stdin
+python3 run.py --boot [DISK] --keys "VER\n"   # headless TriDOS
+```
+
 ---
 
 ## 2. The window
@@ -403,6 +413,8 @@ from machine import Machine
 listing("li a0, 5\nhalt", Machine().constants())
 ```
 
+For plain scripting, `run.py` saves writing the `Machine` boilerplate.
+
 ---
 
 ## 6. How the code is organised
@@ -422,6 +434,7 @@ listing("li a0, 5\nhalt", Machine().constants())
 | `TRIDOS.md` | TriDOS: commands, file system, programs, system calls, how it boots. |
 | `disk.tdsk` | created at run time: the contents of the virtual disk. |
 | `_trisc_fast.*.so` / `.pyd` | created by `build.py`: the compiled engine for this Python version. |
+| `run.py` | headless runner: assemble, run, print the console, exit code |
 
 ```text
         app.py  (window, clock, drawing)
